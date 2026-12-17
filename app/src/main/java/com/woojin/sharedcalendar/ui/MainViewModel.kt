@@ -1,0 +1,539 @@
+package com.woojin.sharedcalendar.ui
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
+import com.woojin.sharedcalendar.data.AppPreferences
+import com.woojin.sharedcalendar.data.CalendarReader
+import com.woojin.sharedcalendar.data.DeviceCalendar
+import com.woojin.sharedcalendar.data.GroupData
+import com.woojin.sharedcalendar.data.GroupRepository
+import com.woojin.sharedcalendar.data.SharedEvent
+import com.woojin.sharedcalendar.sync.CalendarSyncWorker
+import com.woojin.sharedcalendar.sync.SyncScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** 화면 전체가 구독하는 UI 상태 */
+data class MainUiState(
+    val authLoading: Boolean = true,
+    val user: FirebaseUser? = null,
+    val groupId: String? = null,
+    val group: GroupData? = null,
+    val events: List<SharedEvent> = emptyList(),
+    val calendars: List<DeviceCalendar> = emptyList(),
+    val hasCalendarPermission: Boolean = false,
+    val selectedCalendarId: Long = -1L,
+    val selectedCalendarName: String = "",
+    val autoSyncEnabled: Boolean = true,
+    val lastSyncAt: Long = 0L,
+    val nickname: String = "",
+    val busy: Boolean = false,
+    val message: String? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext: Context = application.applicationContext
+    private val prefs = AppPreferences(appContext)
+    private val repo = GroupRepository()
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+
+    private val _uiState = MutableStateFlow(MainUiState())
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private var groupRegistration: ListenerRegistration? = null
+    private var eventsRegistration: ListenerRegistration? = null
+    private var attachedGroupId: String? = null
+
+    private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+        val user = firebaseAuth.currentUser
+        if (user == null) {
+            attachedGroupId = null
+            detachListeners()
+            _uiState.update {
+                it.copy(
+                    authLoading = false,
+                    user = null,
+                    groupId = null,
+                    group = null,
+                    events = emptyList()
+                )
+            }
+        } else {
+            // 다른 계정으로 로그인했다면 이전 계정의 그룹 선택을 지웁니다.
+            if (prefs.accountUid.isNotEmpty() && prefs.accountUid != user.uid) {
+                prefs.selectedGroupId = ""
+                prefs.lastSyncAt = 0L
+            }
+            prefs.accountUid = user.uid
+            if (prefs.nickname.isEmpty()) {
+                prefs.nickname = user.displayName ?: ""
+            }
+            val groupId = prefs.selectedGroupId.ifEmpty { null }
+            _uiState.update {
+                it.copy(
+                    authLoading = false,
+                    user = user,
+                    groupId = if (groupId != null) groupId else it.groupId,
+                    nickname = prefs.nickname,
+                    autoSyncEnabled = prefs.autoSyncEnabled,
+                    lastSyncAt = prefs.lastSyncAt
+                )
+            }
+            if (groupId != null) {
+                attachGroupListeners(groupId)
+                updateAutoSync()
+            }
+        }
+    }
+
+    init {
+        auth.addAuthStateListener(authStateListener)
+        refreshCalendars()
+    }
+
+    // ---------------------------------------------------------------------
+    // 캘린더 목록 / 권한
+    // ---------------------------------------------------------------------
+
+    fun refreshCalendars() {
+        val granted = CalendarReader.hasPermission(appContext)
+        val calendars: List<DeviceCalendar> = if (granted) {
+            try {
+                CalendarReader(appContext).getCalendars()
+            } catch (e: Exception) {
+                _uiState.update { it.copy(message = "캘린더 목록을 읽지 못했습니다: ${e.localizedMessage}") }
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val storedId = prefs.selectedCalendarId
+        val storedName = prefs.selectedCalendarName
+        var selectedId = storedId
+        var selectedName = storedName
+        if (granted && storedId != -1L && calendars.isNotEmpty() && calendars.none { it.id == storedId }) {
+            // 기기에서 사라진 캘린더라면 선택을 해제합니다.
+            selectedId = -1L
+            selectedName = ""
+            prefs.selectedCalendarId = -1L
+            prefs.selectedCalendarName = ""
+        }
+
+        _uiState.update {
+            it.copy(
+                hasCalendarPermission = granted,
+                calendars = calendars,
+                selectedCalendarId = selectedId,
+                selectedCalendarName = selectedName,
+                lastSyncAt = prefs.lastSyncAt,
+                autoSyncEnabled = prefs.autoSyncEnabled
+            )
+        }
+        updateAutoSync()
+    }
+
+    fun onCalendarPermissionResult(granted: Boolean) {
+        refreshCalendars()
+        if (!granted) {
+            _uiState.update { it.copy(message = "캘린더를 공유하려면 '캘린더 읽기' 권한이 필요합니다.") }
+            return
+        }
+        updateAutoSync()
+        val state = _uiState.value
+        if (state.groupId != null && state.selectedCalendarId != -1L) {
+            syncNow(silent = true)
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 로그인 / 회원가입 / 로그아웃
+    // ---------------------------------------------------------------------
+
+    fun signIn(email: String, password: String) {
+        if (email.isBlank() || password.isBlank()) {
+            postMessage("이메일과 비밀번호를 입력해 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                withContext(Dispatchers.IO) { repo.signIn(email, password) }
+                _uiState.update { it.copy(busy = false) }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "로그인에 실패했습니다.")) }
+            }
+        }
+    }
+
+    fun signUp(email: String, password: String, nickname: String) {
+        if (email.isBlank()) {
+            postMessage("이메일을 입력해 주세요.")
+            return
+        }
+        if (password.length < 6) {
+            postMessage("비밀번호는 6자 이상으로 정해 주세요.")
+            return
+        }
+        if (nickname.isBlank()) {
+            postMessage("친구에게 표시될 닉네임을 입력해 주세요.")
+            return
+        }
+        if (nickname.trim().length > MAX_NICKNAME_LENGTH) {
+            postMessage("닉네임은 ${MAX_NICKNAME_LENGTH}자 이내로 입력해 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val cleanNickname = nickname.trim()
+                withContext(Dispatchers.IO) { repo.signUp(email, password, cleanNickname) }
+                prefs.nickname = cleanNickname
+                _uiState.update { it.copy(busy = false, nickname = cleanNickname) }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "회원가입에 실패했습니다.")) }
+            }
+        }
+    }
+
+    fun signOut() {
+        SyncScheduler.disableAutoSync(appContext)
+        repo.signOut()
+        _uiState.update { it.copy(message = null) }
+    }
+
+    // ---------------------------------------------------------------------
+    // 그룹 생성 / 참여 / 나가기
+    // ---------------------------------------------------------------------
+
+    fun createGroup(groupName: String, nickname: String) {
+        if (groupName.isBlank()) {
+            postMessage("그룹 이름을 입력해 주세요.")
+            return
+        }
+        if (nickname.isBlank()) {
+            postMessage("닉네임을 입력해 주세요.")
+            return
+        }
+        if (nickname.trim().length > MAX_NICKNAME_LENGTH) {
+            postMessage("닉네임은 ${MAX_NICKNAME_LENGTH}자 이내로 입력해 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val cleanNickname = nickname.trim()
+                val group = withContext(Dispatchers.IO) { repo.createGroup(groupName, cleanNickname) }
+                onGroupEntered(
+                    group = group,
+                    nickname = cleanNickname,
+                    message = "그룹이 만들어졌습니다. 초대코드(${group.inviteCode})를 친구에게 알려 주세요."
+                )
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "그룹 생성에 실패했습니다.")) }
+            }
+        }
+    }
+
+    fun joinGroup(code: String, nickname: String) {
+        if (code.trim().length != 6) {
+            postMessage("6자리 초대코드를 입력해 주세요.")
+            return
+        }
+        if (nickname.isBlank()) {
+            postMessage("닉네임을 입력해 주세요.")
+            return
+        }
+        if (nickname.trim().length > MAX_NICKNAME_LENGTH) {
+            postMessage("닉네임은 ${MAX_NICKNAME_LENGTH}자 이내로 입력해 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val cleanNickname = nickname.trim()
+                val group = withContext(Dispatchers.IO) { repo.joinGroup(code, cleanNickname) }
+                onGroupEntered(
+                    group = group,
+                    nickname = cleanNickname,
+                    message = "'${group.name}' 그룹에 참여했습니다."
+                )
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "그룹 참여에 실패했습니다.")) }
+            }
+        }
+    }
+
+    private fun onGroupEntered(group: GroupData, nickname: String, message: String) {
+        prefs.nickname = nickname
+        prefs.selectedGroupId = group.id
+        _uiState.update {
+            it.copy(
+                busy = false,
+                groupId = group.id,
+                group = group,
+                nickname = nickname,
+                message = message
+            )
+        }
+        attachGroupListeners(group.id)
+        updateAutoSync()
+        val state = _uiState.value
+        if (state.selectedCalendarId != -1L && CalendarReader.hasPermission(appContext)) {
+            syncNow(silent = true)
+        }
+    }
+
+    /** 공유 해제: 그룹에는 남되 내가 올린 일정만 서버에서 지우고 캘린더 선택을 해제합니다. */
+    fun stopSharing() {
+        val state = _uiState.value
+        val groupId = state.groupId ?: return
+        val uid = repo.currentUid ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            SyncScheduler.disableAutoSync(appContext)
+            try {
+                withContext(Dispatchers.IO) { repo.deleteMyEvents(groupId, uid) }
+                prefs.selectedCalendarId = -1L
+                prefs.selectedCalendarName = ""
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        selectedCalendarId = -1L,
+                        selectedCalendarName = "",
+                        message = "공유를 해제했고 내가 올린 일정을 서버에서 모두 삭제했습니다."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "공유 해제에 실패했습니다.")) }
+                updateAutoSync()
+            }
+        }
+    }
+
+    fun leaveGroup() {
+        val groupId = _uiState.value.groupId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            SyncScheduler.disableAutoSync(appContext)
+            // 나가는 도중 멤버 자격이 사라져 구독이 권한 오류를 내지 않도록 먼저 구독을 끊습니다.
+            attachedGroupId = null
+            detachListeners()
+            try {
+                withContext(Dispatchers.IO) { repo.leaveGroup(groupId) }
+                prefs.selectedGroupId = ""
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        groupId = null,
+                        group = null,
+                        events = emptyList(),
+                        message = "그룹에서 나갔고 내가 올린 일정을 모두 삭제했습니다."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "그룹 나가기에 실패했습니다.")) }
+                attachGroupListeners(groupId)
+                updateAutoSync()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 캘린더 선택 / 자동 동기화 / 즉시 동기화
+    // ---------------------------------------------------------------------
+
+    fun selectCalendar(calendar: DeviceCalendar) {
+        prefs.selectedCalendarId = calendar.id
+        prefs.selectedCalendarName = calendar.displayName
+        _uiState.update {
+            it.copy(
+                selectedCalendarId = calendar.id,
+                selectedCalendarName = calendar.displayName
+            )
+        }
+        updateAutoSync()
+        val state = _uiState.value
+        if (state.groupId != null) {
+            syncNow(silent = true)
+        }
+    }
+
+    fun setAutoSync(enabled: Boolean) {
+        prefs.autoSyncEnabled = enabled
+        _uiState.update {
+            it.copy(
+                autoSyncEnabled = enabled,
+                message = if (enabled) {
+                    "자동 동기화를 켰습니다. 캘린더가 바뀌면 자동으로 공유되고, 15분마다 백업 동기화합니다."
+                } else {
+                    "자동 동기화를 껐습니다. '지금 바로 동기화'로 직접 동기화할 수 있습니다."
+                }
+            )
+        }
+        updateAutoSync()
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        val state = _uiState.value
+        if (state.groupId == null) {
+            postMessage("먼저 그룹에 참여해 주세요.")
+            return
+        }
+        if (state.selectedCalendarId == -1L) {
+            postMessage("공유할 캘린더를 먼저 선택해 주세요.")
+            return
+        }
+        if (!CalendarReader.hasPermission(appContext)) {
+            postMessage("캘린더 읽기 권한을 먼저 허용해 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val outcome = withContext(Dispatchers.IO) { CalendarSyncWorker.performSync(appContext) }
+                val msg = when {
+                    outcome.skippedReason != null -> "동기화를 건너뛰었습니다: ${outcome.skippedReason}"
+                    else -> "동기화 완료 (${outcome.uploaded}개 일정 반영, ${outcome.deleted}개 정리)"
+                }
+                _uiState.update {
+                    it.copy(
+                        busy = false,
+                        lastSyncAt = prefs.lastSyncAt,
+                        message = if (silent && outcome.skippedReason == null) it.message else msg
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(busy = false, message = "동기화 실패: ${friendlyMessage(e, "잠시 후 다시 시도해 주세요.")}")
+                }
+            }
+        }
+    }
+
+    /** 현재 상태 기준으로 자동 동기화 예약을 켜거나 끕니다. */
+    private fun updateAutoSync() {
+        val state = _uiState.value
+        // 로그인 전에는 예약 상태를 건드리지 않습니다. (로그아웃/그룹 나가기는 각자 명시적으로 취소)
+        if (state.user == null) return
+        val ready = state.user != null &&
+            state.groupId != null &&
+            state.selectedCalendarId != -1L &&
+            state.autoSyncEnabled &&
+            CalendarReader.hasPermission(appContext)
+        if (ready) {
+            SyncScheduler.enableAutoSync(appContext)
+        } else {
+            SyncScheduler.disableAutoSync(appContext)
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 실시간 구독
+    // ---------------------------------------------------------------------
+
+    private fun attachGroupListeners(groupId: String) {
+        if (attachedGroupId == groupId && groupRegistration != null) return
+        detachListeners()
+        attachedGroupId = groupId
+        groupRegistration = repo.listenGroup(
+            groupId = groupId,
+            onData = { group ->
+                if (group == null) {
+                    // 그룹 문서가 사라졌거나 접근할 수 없는 경우
+                    attachedGroupId = null
+                    detachListeners()
+                    prefs.selectedGroupId = ""
+                    SyncScheduler.disableAutoSync(appContext)
+                    _uiState.update {
+                        it.copy(
+                            groupId = null,
+                            group = null,
+                            events = emptyList(),
+                            message = "그룹 정보를 찾을 수 없습니다. 새 그룹을 만들거나 초대코드로 다시 참여해 주세요."
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(group = group) }
+                }
+            },
+            onError = { error ->
+                _uiState.update { it.copy(message = "그룹 정보를 불러오지 못했습니다: $error") }
+            }
+        )
+        eventsRegistration = repo.listenEvents(
+            groupId = groupId,
+            onData = { events ->
+                _uiState.update { it.copy(events = events) }
+            },
+            onError = { error ->
+                _uiState.update { it.copy(message = "공유 일정을 불러오지 못했습니다: $error") }
+            }
+        )
+    }
+
+    private fun detachListeners() {
+        groupRegistration?.remove()
+        eventsRegistration?.remove()
+        groupRegistration = null
+        eventsRegistration = null
+    }
+
+    // ---------------------------------------------------------------------
+    // 기타
+    // ---------------------------------------------------------------------
+
+    fun postMessage(message: String) {
+        _uiState.update { it.copy(message = message) }
+    }
+
+    fun clearMessage() {
+        _uiState.update { it.copy(message = null) }
+    }
+
+    private fun friendlyMessage(e: Throwable, fallback: String): String {
+        return when (e) {
+            is FirebaseAuthException -> when (e.errorCode) {
+                "ERROR_INVALID_EMAIL" -> "이메일 형식이 올바르지 않습니다."
+                "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL", "ERROR_INVALID_LOGIN_CREDENTIALS" ->
+                    "이메일 또는 비밀번호가 올바르지 않습니다."
+                "ERROR_EMAIL_ALREADY_IN_USE" -> "이미 가입된 이메일입니다. 로그인해 주세요."
+                "ERROR_WEAK_PASSWORD" -> "비밀번호는 6자 이상이어야 합니다."
+                "ERROR_USER_NOT_FOUND" -> "가입되지 않은 이메일입니다."
+                "ERROR_TOO_MANY_REQUESTS" -> "시도가 너무 많습니다. 잠시 후 다시 시도해 주세요."
+                "ERROR_NETWORK_REQUEST_FAILED" -> "네트워크 연결을 확인해 주세요."
+                else -> e.localizedMessage ?: fallback
+            }
+            is FirebaseFirestoreException -> when (e.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    "권한이 없습니다. 로그인 상태와 Firestore 보안 규칙을 확인해 주세요."
+                FirebaseFirestoreException.Code.UNAVAILABLE -> "네트워크에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요."
+                else -> e.localizedMessage ?: fallback
+            }
+            else -> e.message?.takeIf { it.isNotBlank() } ?: fallback
+        }
+    }
+
+    override fun onCleared() {
+        auth.removeAuthStateListener(authStateListener)
+        detachListeners()
+        super.onCleared()
+    }
+
+    private companion object {
+        const val MAX_NICKNAME_LENGTH = 20
+    }
+}

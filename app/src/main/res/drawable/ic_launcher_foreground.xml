@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- calendar body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,32 L70,32 A6,6 0 0 1 76,38 L76,72 A6,6 0 0 1 70,78 L38,78 A6,6 0 0 1 32,72 L32,38 A6,6 0 0 1 38,32 Z" />
+    <!-- header band -->
+    <path
+        android:fillColor="#1E6FD9"
+        android:pathData="M32,42 L76,42 L76,50 L32,50 Z" />
+    <!-- binding rings -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,26 L44,26 L44,38 L40,38 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64,26 L68,26 L68,38 L64,38 Z" />
+    <!-- date dots -->
+    <path
+        android:fillColor="#1E6FD9"
+        android:pathData="M39,57 L47,57 L47,65 L39,65 Z" />
+    <path
+        android:fillColor="#1E6FD9"
+        android:pathData="M50,57 L58,57 L58,65 L50,65 Z" />
+    <path
+        android:fillColor="#1E6FD9"
+        android:pathData="M61,57 L69,57 L69,65 L61,65 Z" />
+</vector>
