@@ -23,11 +23,12 @@ data class GroupData(
     val memberNames: Map<String, String> = emptyMap()
 )
 
-/** 공유 일정 문서(groups/{groupId}/events/{uid}_{eventId}) */
+/** 공유 일정 문서(groups/{groupId}/events/{uid}_{calendarId}_{eventId}_{startMillis}) */
 data class SharedEvent(
     val docId: String = "",
     val ownerUid: String = "",
     val ownerName: String = "",
+    val calendarId: Long = 0L,
     val eventId: Long = 0L,
     val title: String = "",
     val startMillis: Long = 0L,
@@ -41,8 +42,8 @@ data class SharedEvent(
  * Firestore 구조
  *  - invites/{code}                     : { groupId, createdBy, createdAt }
  *  - groups/{groupId}                   : { name, inviteCode, ownerUid, members[], memberNames{}, createdAt }
- *  - groups/{groupId}/events/{docId}    : { ownerUid, ownerName, eventId, title, startMillis, endMillis, allDay, updatedAt }
- *      docId = "${ownerUid}_${eventId}"
+ *  - groups/{groupId}/events/{docId}    : { ownerUid, ownerName, calendarId, eventId, title, startMillis, endMillis, allDay, updatedAt }
+ *      docId = "${ownerUid}_${calendarId}_${eventId}_${startMillis}" (반복 일정 회차 구분)
  */
 class GroupRepository {
 
@@ -304,6 +305,7 @@ class GroupRepository {
                         docId = d.id,
                         ownerUid = d.getString("ownerUid") ?: "",
                         ownerName = d.getString("ownerName") ?: "멤버",
+                        calendarId = d.getLong("calendarId") ?: 0L,
                         eventId = d.getLong("eventId") ?: 0L,
                         title = d.getString("title") ?: "(제목 없음)",
                         startMillis = start,

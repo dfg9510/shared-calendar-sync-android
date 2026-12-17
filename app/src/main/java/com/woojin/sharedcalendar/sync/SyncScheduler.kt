@@ -66,7 +66,7 @@ object SyncScheduler {
         val prefs = AppPreferences(appContext)
         val configured = prefs.autoSyncEnabled &&
             prefs.selectedGroupId.isNotEmpty() &&
-            prefs.selectedCalendarId != -1L &&
+            prefs.calendarSelectionSaved && prefs.selectedCalendarIds.isNotEmpty() &&
             CalendarReader.hasPermission(appContext) &&
             FirebaseAuth.getInstance().currentUser != null
         if (!configured) return

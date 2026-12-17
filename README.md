@@ -1,10 +1,11 @@
 # 공유 캘린더 (Shared Calendar Sync) — Android
 
-지인끼리 **자기 캘린더에서 딱 하나만 골라** 공유하고, 그 캘린더가 바뀌면 **자동으로 동기화**되는 안드로이드 앱입니다.
+지인끼리 **자기 캘린더를 골라(여러 개 가능)** 공유하고, 그 캘린더가 바뀌면 **자동으로 동기화**되는 안드로이드 앱입니다. 공유 일정은 네이버 캘린더를 참고한 월간 캘린더 형태로 보입니다.
 Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 만들었습니다.
 
-- **읽는 정보(최소 수집)**: 선택한 캘린더 1개의 일정에서 `제목`, `시작/종료 시간`, `종일 여부`만 읽습니다.
+- **읽는 정보(최소 수집)**: 선택한 캘린더들의 일정에서 `제목`, `시작/종료 시간`, `종일 여부`만 읽습니다.
   일정 설명(description), 장소(location), 참석자(attendees)는 아예 읽지 않습니다.
+- **조회 범위**: 오늘 기준 **최근 1년 ~ 앞으로 1년** 일정을 가져옵니다. `CalendarContract.Instances`로 조회하므로 반복 일정은 회차별로 펼쳐져 공유됩니다. 범위를 벗어난 과거 일정은 동기화 때 서버에서도 정리됩니다.
 - **동기화 방식**
   1. 캘린더가 바뀌면 즉시(OS 배치 정책 안에서) 자동 동기화 — WorkManager `addContentUriTrigger(CalendarContract.Events.CONTENT_URI)` + OneTimeWorkRequest, 실행이 끝나면 Worker가 스스로 다음 트리거를 다시 겁니다.
   2. 15분마다 백업 동기화 — WorkManager `PeriodicWorkRequest` (WorkManager 최소 주기 15분)
@@ -65,6 +66,7 @@ Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 
    - `invites/{code}`: 로그인한 사용자만 조회, 만든 사람만 삭제
    - `groups/{groupId}`: 멤버만 읽기 / 생성은 로그인한 사용자 본인(초대코드 문서가 먼저 있어야 함) / 수정은 "초대코드가 맞는 본인 추가" 또는 "본인 제거"만
    - `groups/{groupId}/events/{docId}`: 멤버만 읽기 / 만들기·수정·삭제는 멤버이면서 작성자 본인(`ownerUid == request.auth.uid`)만
+   - ⚠️ 이번 수정으로 일정 문서에 `calendarId` 필드가 추가됐습니다. 이미 규칙을 게시한 경우 **새 `firestore.rules` 내용을 다시 게시**해야 동기화가 거부되지 않습니다.
 
 ### 3-5. 안드로이드 앱 등록 + `google-services.json` 받기
 1. Firebase 콘솔 왼쪽 위 **프로젝트 설정(톱니바퀴) > 프로젝트 설정** → **Your apps** 탭 → **Android** 아이콘(안드로이드 로봇)을 누릅니다.
@@ -96,10 +98,11 @@ Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 
 1. **회원가입**: 이메일·비밀번호(6자 이상)·닉네임을 입력하고 회원가입합니다.
 2. **그룹 만들기** (한 명이): 그룹 이름을 입력해 그룹을 만들면 **6자리 초대코드**가 생깁니다. 상단의 **복사** 버튼으로 복사해 지인에게 알려 줍니다.
 3. **초대코드로 참여** (나머지): 친구에게 받은 6자리 코드와 닉네임을 입력해 참여합니다.
-4. **공유할 캘린더 선택**: '1. 공유할 캘린더 선택'에서 기기 안의 캘린더 목록 중 **하나만** 고릅니다(처음에는 캘린더 읽기 권한을 허용).
-   - 고르는 즉시 그 캘린더만 서버에 공유됩니다.
-5. **자동 동기화 스위치**: 켜면 캘린더가 바뀔 때 즉시, 그리고 15분마다 백업 동기화됩니다. 끄면 '지금 바로 동기화' 버튼으로만 직접 동기화합니다.
-6. **공유 캘린더 일정**: 멤버 전원의 일정이 날짜·시간순 카드로 보이고, 카드 오른쪽에 올린 사람의 이름 태그가 붙습니다.
+4. **공유할 캘린더 선택**: 처음 한 번 메인 화면에서 기기 캘린더를 **여러 개** 골라 저장합니다(처음에는 캘린더 읽기 권한을 허용).
+   - 저장하면 선택 영역은 메인에서 사라지고, 이후 수정은 우측 상단 **설정(⚙)**에서 합니다. 선택을 모두 해제하고 저장하면 내가 올린 일정이 서버에서 정리됩니다.
+5. **동기화**: 메인에는 '지금 바로 동기화' 버튼만 있고, **자동 동기화 스위치는 설정**에 있습니다. 켜면 캘린더가 바뀔 때 즉시, 그리고 15분마다 백업 동기화됩니다.
+6. **공유 캘린더 일정**: 멤버 전원의 일정이 **월간 캘린더** 형태로 보입니다(오늘 날짜가 기본 선택, 일요일 빨강/토요일 파랑, 오늘은 초록 표시). 날짜를 누르면 아래에 그날 일정이 멤버 색상과 함께 나옵니다.
+   - **멤버별 색상**은 설정에서 멤버마다 고를 수 있고, 이 기기에만 저장됩니다.
 7. **공유 해제 (내 일정 삭제)**: 그룹에는 남되 내가 공유한 일정만 서버에서 모두 지우고 캘린더 선택을 해제합니다. 나중에 다시 캘린더를 고르면 다시 공유됩니다.
 8. **그룹 나가기 (내 일정 삭제)**: 그룹에서 나가면 내가 올린 일정이 서버에서 모두 삭제되고 자동 동기화가 꺼집니다.
 
@@ -125,14 +128,14 @@ shared-calendar-sync/
 │       └── java/com/woojin/sharedcalendar/
 │           ├── MainActivity.kt
 │           ├── data/
-│           │   ├── CalendarReader.kt      ← 기기 캘린더 목록 / 선택한 calendarId 1개의 일정만 조회
+│           │   ├── CalendarReader.kt      ← 기기 캘린더 목록 / 선택한 캘린더들의 최근 1년~앞으로 1년 일정(Instances) 조회
 │           │   ├── GroupRepository.kt     ← Auth 로그인·회원가입, 그룹 생성/참여/나가기, 실시간 구독
-│           │   └── AppPreferences.kt      ← 선택한 캘린더/그룹, 자동 동기화 ON/OFF 저장
+│           │   └── AppPreferences.kt      ← 선택한 캘린더들/그룹, 자동 동기화, 멤버별 색상 저장
 │           ├── sync/
 │           │   ├── CalendarSyncWorker.kt  ← CoroutineWorker: upsert + 로컬에서 삭제된 일정 정리
 │           │   └── SyncScheduler.kt       ← content URI 트리거 + 15분 주기 백업 예약
 │           └── ui/
-│               ├── MainScreen.kt          ← 로그인/그룹/캘린더 선택/일정 목록 Compose 화면
+│               ├── MainScreen.kt          ← 로그인/그룹/월간 캘린더/설정 Compose 화면
 │               ├── MainViewModel.kt       ← 화면 상태와 동작
 │               └── theme/Theme.kt
 └── README.md
@@ -143,12 +146,13 @@ shared-calendar-sync/
 ```
 invites/{code}                      { groupId, createdBy, createdAt }
 groups/{groupId}                    { name, inviteCode, ownerUid, members:[uid,...], memberNames:{uid:닉네임}, createdAt }
-groups/{groupId}/events/{uid}_{eventId}
-                                    { ownerUid, ownerName, eventId, title, startMillis, endMillis, allDay, updatedAt }
+groups/{groupId}/events/{uid}_{calendarId}_{eventId}_{startMillis}
+                                    { ownerUid, ownerName, calendarId, eventId, title, startMillis, endMillis, allDay, updatedAt }
 ```
 
-- 일정 문서 ID가 `{내 uid}_{eventId}` 이므로 멤버마다 자기 문서만 만들고 고칠 수 있습니다.
-- 동기화할 때 서버에 있는 "내가 올린 문서"와 기기의 현재 일정 ID를 비교해, 기기에서 지워진 일정은 서버에서도 삭제합니다.
+- 일정 문서 ID가 `{내 uid}_{calendarId}_{eventId}_{startMillis}` 이므로 멤버마다 자기 문서만 만들고 고칠 수 있고, 반복 일정 회차끼리 겹치지 않습니다.
+- 동기화할 때 서버에 있는 "내가 올린 문서"와 기기의 현재 일정(최근 1년~앞으로 1년)을 비교해, 기기에서 지워졌거나 선택 해제한 캘린더의 일정, 조회 범위를 벗어난 일정은 서버에서도 삭제합니다.
+- 구버전에서 단일 캘린더를 골라 둔 경우, 업데이트 후 그 선택이 다중 선택으로 자동 이전되고 메인 선택 영역은 다시 나타나지 않습니다.
 
 ---
 
@@ -162,7 +166,7 @@ groups/{groupId}/events/{uid}_{eventId}
 | 친구가 초대코드로 참여 못 함 | 코드 6자리 대문자 확인, 그룹을 만든 사람이 초대코드를 만들어 둔 상태인지 확인 |
 | 캘린더 목록이 비어 있음 | '캘린더 읽기 권한 허용'을 눌렀는지, 폰의 캘린더 앱에 캘린더가 하나 이상 있는지 확인 |
 | 자동 동기화가 늦어짐 | 배터리 절약 모드/제조사 최적화로 백그라운드가 제한될 수 있습니다. 폰 설정에서 이 앱의 배터리 최적화를 해제하고 앱을 한 번 열어 두면 좋습니다. 15분 주기 백업은 WorkManager 최소 간격입니다. |
-| 같은 캘린더의 반복 일정 | 기기 캘린더 제공자가 반복 일정을 펼쳐 저장하는 형태에 따라 개별 회차가 아니라 원본 일정 정보로 보일 수 있습니다. |
+| 반복 일정이 안 보임 | 최근 1년~앞으로 1년 범위 안의 회차만 공유됩니다. 범위 밖 회차는 표시되지 않습니다. |
 
 ## 8. 비용·운영 참고
 

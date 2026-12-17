@@ -114,8 +114,8 @@ service cloud.firestore {
 
       // ---------------------------------------------------------------
       // 공유 일정: groups/{groupId}/events/{eventDocId}
-      //   docId = "{ownerUid}_{eventId}"
-      //   { ownerUid, ownerName, eventId, title, startMillis, endMillis, allDay, updatedAt }
+      //   docId = "{ownerUid}_{calendarId}_{eventId}_{startMillis}"
+      //   { ownerUid, ownerName, calendarId, eventId, title, startMillis, endMillis, allDay, updatedAt }
       // ---------------------------------------------------------------
       match /events/{eventDocId} {
 
@@ -127,7 +127,7 @@ service cloud.firestore {
         // 저장할 수 있는 필드와 형식을 제한합니다. (최소 정보만 저장)
         function validEvent() {
           return request.resource.data.keys().hasOnly([
-              'ownerUid', 'ownerName', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay', 'updatedAt'
+              'ownerUid', 'ownerName', 'calendarId', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay', 'updatedAt'
             ])
             && request.resource.data.keys().hasAll([
               'ownerUid', 'ownerName', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay'
@@ -137,6 +137,7 @@ service cloud.firestore {
             && request.resource.data.ownerName.size() <= 30
             && request.resource.data.title is string
             && request.resource.data.title.size() <= 200
+            && (!('calendarId' in request.resource.data) || request.resource.data.calendarId is number)
             && request.resource.data.eventId is number
             && request.resource.data.startMillis is number
             && request.resource.data.endMillis is number

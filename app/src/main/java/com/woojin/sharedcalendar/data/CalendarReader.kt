@@ -1,18 +1,25 @@
 package com.woojin.sharedcalendar.data
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
+import java.time.LocalDate
+import java.time.ZoneId
 
 /**
  * 기기(안드로이드 캘린더 제공자)에 저장된 캘린더와 일정을 읽는 도우미.
  *
  * 최소 정보 수집 원칙:
  *  - 캘린더 목록: _ID, 표시 이름, 계정 이름, 색상만 조회
- *  - 일정: 사용자가 고른 캘린더 ID 1개의 일정 중 eventId, title, startMillis, endMillis, allDay만 조회
+ *  - 일정: 사용자가 고른 캘린더들의 일정 중 calendarId, eventId, title, startMillis, endMillis, allDay만 조회
  *  - description, attendees, location 등 민감 정보는 projection에 넣지 않아 아예 읽지 않습니다.
+ *
+ * 조회 범위: 오늘 기준 최근 1년 ~ 앞으로 1년.
+ *  - CalendarContract.Instances를 사용하므로 반복 일정이 회차별로 펼쳐져 각 회차가 개별 일정으로 공유됩니다.
+ *  - 범위를 벗어난 과거 일정은 동기화 때 서버에서도 정리됩니다.
  */
 data class DeviceCalendar(
     val id: Long,
@@ -22,6 +29,7 @@ data class DeviceCalendar(
 )
 
 data class LocalEvent(
+    val calendarId: Long,
     val eventId: Long,
     val title: String,
     val startMillis: Long,
@@ -57,7 +65,7 @@ class CalendarReader(private val context: Context) {
                 val id = c.getLong(idIndex)
                 val name = c.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: "(이름 없는 캘린더)"
                 val account = c.getString(accountIndex) ?: ""
-                val color = if (c.isNull(colorIndex)) 0xFF1E6FD9.toInt() else c.getInt(colorIndex)
+                val color = if (c.isNull(colorIndex)) 0xFF03C75A.toInt() else c.getInt(colorIndex)
                 result.add(DeviceCalendar(id = id, displayName = name, accountName = account, color = color))
             }
         }
@@ -65,43 +73,63 @@ class CalendarReader(private val context: Context) {
     }
 
     /**
-     * 선택한 [calendarId] 하나에 속한, 삭제되지 않은 일정만 읽습니다.
-     * 반환하는 정보는 eventId, title, startMillis, endMillis, allDay뿐입니다.
+     * 선택한 [calendarIds]에 속한 일정을 최근 1년 ~ 앞으로 1년 범위에서 읽습니다.
+     * Instances 조회라 반복 일정은 회차별로 펼쳐집니다.
+     * 반환하는 정보는 calendarId, eventId, title, startMillis, endMillis, allDay뿐입니다.
      */
-    fun readEvents(calendarId: Long): List<LocalEvent> {
-        if (!hasPermission(context)) return emptyList()
-        val result = mutableListOf<LocalEvent>()
+    fun readEvents(calendarIds: Collection<Long>): List<LocalEvent> {
+        if (!hasPermission(context) || calendarIds.isEmpty()) return emptyList()
+
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val rangeStart = today.minusYears(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val rangeEnd = today.plusYears(1).atStartOfDay(zone).toInstant().toEpochMilli()
+
+        val uriBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(uriBuilder, rangeStart)
+        ContentUris.appendId(uriBuilder, rangeEnd)
+
         val projection = arrayOf(
-            CalendarContract.Events._ID,
-            CalendarContract.Events.TITLE,
-            CalendarContract.Events.DTSTART,
-            CalendarContract.Events.DTEND,
-            CalendarContract.Events.ALL_DAY
+            CalendarContract.Instances.EVENT_ID,
+            CalendarContract.Instances.CALENDAR_ID,
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END,
+            CalendarContract.Instances.ALL_DAY
         )
-        val selection = "${CalendarContract.Events.CALENDAR_ID} = ? AND ${CalendarContract.Events.DELETED} = 0"
-        val selectionArgs = arrayOf(calendarId.toString())
+        val placeholders = calendarIds.joinToString(",") { "?" }
+        val selection = "${CalendarContract.Instances.CALENDAR_ID} IN ($placeholders)"
+        val selectionArgs = calendarIds.map { it.toString() }.toTypedArray()
+
+        val result = mutableListOf<LocalEvent>()
+        val seen = mutableSetOf<String>()
         val cursor = context.contentResolver.query(
-            CalendarContract.Events.CONTENT_URI,
+            uriBuilder.build(),
             projection,
             selection,
             selectionArgs,
-            "${CalendarContract.Events.DTSTART} ASC"
+            "${CalendarContract.Instances.BEGIN} ASC"
         )
         cursor?.use { c ->
-            val idIndex = c.getColumnIndexOrThrow(CalendarContract.Events._ID)
-            val titleIndex = c.getColumnIndexOrThrow(CalendarContract.Events.TITLE)
-            val startIndex = c.getColumnIndexOrThrow(CalendarContract.Events.DTSTART)
-            val endIndex = c.getColumnIndexOrThrow(CalendarContract.Events.DTEND)
-            val allDayIndex = c.getColumnIndexOrThrow(CalendarContract.Events.ALL_DAY)
-            while (c.moveToNext()) {
-                val eventId = c.getLong(idIndex)
+            val eventIdIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.EVENT_ID)
+            val calendarIdIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.CALENDAR_ID)
+            val titleIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.TITLE)
+            val beginIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.BEGIN)
+            val endIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.END)
+            val allDayIndex = c.getColumnIndexOrThrow(CalendarContract.Instances.ALL_DAY)
+            while (c.moveToNext() && result.size < MAX_EVENTS) {
+                val calendarId = c.getLong(calendarIdIndex)
+                val eventId = c.getLong(eventIdIndex)
+                val start = if (c.isNull(beginIndex)) 0L else c.getLong(beginIndex)
+                // 같은 회차가 중복 반환되는 경우를 대비한 중복 제거
+                if (!seen.add("${calendarId}_${eventId}_$start")) continue
                 val title = c.getString(titleIndex)?.trim()?.takeIf { it.isNotEmpty() } ?: "(제목 없음)"
-                val start = if (c.isNull(startIndex)) 0L else c.getLong(startIndex)
                 val rawEnd = if (c.isNull(endIndex)) start else c.getLong(endIndex)
                 val end = if (rawEnd < start) start else rawEnd
                 val allDay = c.getInt(allDayIndex) != 0
                 result.add(
                     LocalEvent(
+                        calendarId = calendarId,
                         eventId = eventId,
                         title = title,
                         startMillis = start,
@@ -115,6 +143,9 @@ class CalendarReader(private val context: Context) {
     }
 
     companion object {
+        /** 한 번의 동기화로 올릴 수 있는 일정 수 상한(과도한 쓰기 방지) */
+        private const val MAX_EVENTS = 10_000
+
         fun hasPermission(context: Context): Boolean {
             return ContextCompat.checkSelfPermission(
                 context,

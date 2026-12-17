@@ -34,8 +34,9 @@ data class MainUiState(
     val events: List<SharedEvent> = emptyList(),
     val calendars: List<DeviceCalendar> = emptyList(),
     val hasCalendarPermission: Boolean = false,
-    val selectedCalendarId: Long = -1L,
-    val selectedCalendarName: String = "",
+    val selectedCalendarIds: Set<Long> = emptySet(),
+    val calendarSelectionSaved: Boolean = false,
+    val memberColors: Map<String, Int> = emptyMap(),
     val autoSyncEnabled: Boolean = true,
     val lastSyncAt: Long = 0L,
     val nickname: String = "",
@@ -50,7 +51,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = GroupRepository()
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            selectedCalendarIds = prefs.selectedCalendarIds,
+            calendarSelectionSaved = prefs.calendarSelectionSaved,
+            memberColors = prefs.memberColors,
+            autoSyncEnabled = prefs.autoSyncEnabled,
+            lastSyncAt = prefs.lastSyncAt,
+            nickname = prefs.nickname
+        )
+    )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var groupRegistration: ListenerRegistration? = null
@@ -88,6 +98,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     user = user,
                     groupId = if (groupId != null) groupId else it.groupId,
                     nickname = prefs.nickname,
+                    selectedCalendarIds = prefs.selectedCalendarIds,
+                    calendarSelectionSaved = prefs.calendarSelectionSaved,
+                    memberColors = prefs.memberColors,
                     autoSyncEnabled = prefs.autoSyncEnabled,
                     lastSyncAt = prefs.lastSyncAt
                 )
@@ -121,24 +134,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emptyList()
         }
 
-        val storedId = prefs.selectedCalendarId
-        val storedName = prefs.selectedCalendarName
-        var selectedId = storedId
-        var selectedName = storedName
-        if (granted && storedId != -1L && calendars.isNotEmpty() && calendars.none { it.id == storedId }) {
-            // 기기에서 사라진 캘린더라면 선택을 해제합니다.
-            selectedId = -1L
-            selectedName = ""
-            prefs.selectedCalendarId = -1L
-            prefs.selectedCalendarName = ""
+        // 기기에서 사라진 캘린더는 선택에서 제외합니다.
+        var selectedIds = prefs.selectedCalendarIds
+        if (granted && calendars.isNotEmpty()) {
+            val availableIds = calendars.map { it.id }.toSet()
+            val pruned = selectedIds.intersect(availableIds)
+            if (pruned != selectedIds) {
+                selectedIds = pruned
+                prefs.selectedCalendarIds = pruned
+            }
         }
 
         _uiState.update {
             it.copy(
                 hasCalendarPermission = granted,
                 calendars = calendars,
-                selectedCalendarId = selectedId,
-                selectedCalendarName = selectedName,
+                selectedCalendarIds = selectedIds,
+                calendarSelectionSaved = prefs.calendarSelectionSaved,
+                memberColors = prefs.memberColors,
                 lastSyncAt = prefs.lastSyncAt,
                 autoSyncEnabled = prefs.autoSyncEnabled
             )
@@ -154,7 +167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         updateAutoSync()
         val state = _uiState.value
-        if (state.groupId != null && state.selectedCalendarId != -1L) {
+        if (state.groupId != null && state.calendarSelectionSaved) {
             syncNow(silent = true)
         }
     }
@@ -292,7 +305,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachGroupListeners(group.id)
         updateAutoSync()
         val state = _uiState.value
-        if (state.selectedCalendarId != -1L && CalendarReader.hasPermission(appContext)) {
+        if (state.calendarSelectionSaved && CalendarReader.hasPermission(appContext)) {
             syncNow(silent = true)
         }
     }
@@ -307,13 +320,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SyncScheduler.disableAutoSync(appContext)
             try {
                 withContext(Dispatchers.IO) { repo.deleteMyEvents(groupId, uid) }
-                prefs.selectedCalendarId = -1L
-                prefs.selectedCalendarName = ""
+                prefs.clearCalendarSelection()
                 _uiState.update {
                     it.copy(
                         busy = false,
-                        selectedCalendarId = -1L,
-                        selectedCalendarName = "",
+                        selectedCalendarIds = emptySet(),
+                        calendarSelectionSaved = false,
                         message = "공유를 해제했고 내가 올린 일정을 서버에서 모두 삭제했습니다."
                     )
                 }
@@ -356,20 +368,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 캘린더 선택 / 자동 동기화 / 즉시 동기화
     // ---------------------------------------------------------------------
 
-    fun selectCalendar(calendar: DeviceCalendar) {
-        prefs.selectedCalendarId = calendar.id
-        prefs.selectedCalendarName = calendar.displayName
+    /**
+     * 공유할 캘린더 선택(여러 개)을 저장합니다.
+     * 저장하면 메인에서 선택 영역이 숨겨지고, 이후 수정은 설정에서 합니다.
+     * 빈 선택으로 저장하면 내가 올린 일정이 동기화 때 서버에서 정리됩니다.
+     */
+    fun saveCalendarSelection(calendarIds: Set<Long>) {
+        prefs.selectedCalendarIds = calendarIds
+        prefs.calendarSelectionSaved = true
         _uiState.update {
             it.copy(
-                selectedCalendarId = calendar.id,
-                selectedCalendarName = calendar.displayName
+                selectedCalendarIds = calendarIds,
+                calendarSelectionSaved = true,
+                message = if (calendarIds.isEmpty()) {
+                    "공유할 캘린더를 모두 해제했습니다. 내가 올린 일정을 정리합니다."
+                } else {
+                    "캘린더 ${calendarIds.size}개를 공유하도록 저장했습니다."
+                }
             )
         }
         updateAutoSync()
-        val state = _uiState.value
-        if (state.groupId != null) {
+        if (_uiState.value.groupId != null) {
             syncNow(silent = true)
         }
+    }
+
+    /** 멤버 표시 색상을 이 기기에 저장합니다(설정 > 멤버별 색상). */
+    fun setMemberColor(uid: String, argb: Int) {
+        prefs.setMemberColor(uid, argb)
+        _uiState.update { it.copy(memberColors = prefs.memberColors) }
     }
 
     fun setAutoSync(enabled: Boolean) {
@@ -393,8 +420,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("먼저 그룹에 참여해 주세요.")
             return
         }
-        if (state.selectedCalendarId == -1L) {
-            postMessage("공유할 캘린더를 먼저 선택해 주세요.")
+        if (!state.calendarSelectionSaved) {
+            postMessage("공유할 캘린더를 먼저 선택해 저장해 주세요.")
             return
         }
         if (!CalendarReader.hasPermission(appContext)) {
@@ -431,7 +458,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.user == null) return
         val ready = state.user != null &&
             state.groupId != null &&
-            state.selectedCalendarId != -1L &&
+            state.calendarSelectionSaved &&
+            state.selectedCalendarIds.isNotEmpty() &&
             state.autoSyncEnabled &&
             CalendarReader.hasPermission(appContext)
         if (ready) {

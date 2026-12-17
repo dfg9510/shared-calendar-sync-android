@@ -31,8 +31,8 @@ private class SyncOp(
 /**
  * 캘린더 동기화 작업(WorkManager).
  *  - 캘린더 내용 변경(content URI trigger) 또는 15분 주기 백업 작업이 이 Worker를 깨웁니다.
- *  - 저장된 selectedCalendarId의 일정만 읽어서
- *    groups/{groupId}/events/{uid}_{eventId} 문서로 upsert하고,
+ *  - 저장된 selectedCalendarIds(여러 개)의 일정만 읽어서
+ *    groups/{groupId}/events/{uid}_{calendarId}_{eventId}_{startMillis} 문서로 upsert하고,
  *    로컬에서 사라진(삭제된) 내 일정 문서는 Firestore에서 정리합니다.
  */
 class CalendarSyncWorker(
@@ -72,21 +72,23 @@ class CalendarSyncWorker(
         suspend fun performSync(context: Context): SyncOutcome = withContext(Dispatchers.IO) {
             val appContext = context.applicationContext
             val prefs = AppPreferences(appContext)
-            val calendarId = prefs.selectedCalendarId
+            val calendarIds = prefs.selectedCalendarIds
             val groupId = prefs.selectedGroupId
             val uid = FirebaseAuth.getInstance().currentUser?.uid
 
             if (uid == null) return@withContext SyncOutcome(skippedReason = "로그인이 필요합니다.")
             if (groupId.isEmpty()) return@withContext SyncOutcome(skippedReason = "참여 중인 그룹이 없습니다.")
-            if (calendarId == -1L) return@withContext SyncOutcome(skippedReason = "공유할 캘린더가 선택되지 않았습니다.")
+            if (!prefs.calendarSelectionSaved) {
+                return@withContext SyncOutcome(skippedReason = "공유할 캘린더가 선택되지 않았습니다.")
+            }
             if (!CalendarReader.hasPermission(appContext)) {
                 return@withContext SyncOutcome(skippedReason = "캘린더 읽기 권한이 없습니다.")
             }
 
             val reader = CalendarReader(appContext)
-            // 선택한 캘린더 1개의 최소 정보(eventId, title, start, end, allDay)만 읽습니다.
-            val localEvents = reader.readEvents(calendarId)
-            val localEventIds = localEvents.map { it.eventId }.toSet()
+            // 선택한 캘린더들의 최소 정보(calendarId, eventId, title, start, end, allDay)만 읽습니다.
+            // 선택을 모두 해제한 경우(calendarIds가 비어 있음)에는 내 기존 문서를 정리만 합니다.
+            val localEvents = reader.readEvents(calendarIds)
 
             val db = FirebaseFirestore.getInstance()
             val eventsCol = db.collection(COLLECTION_GROUPS)
@@ -103,11 +105,15 @@ class CalendarSyncWorker(
 
             // 쓸 작업과 지울 작업을 모아 400개 단위로 나눠 batch 커밋합니다.
             val ops = mutableListOf<SyncOp>()
+            val localDocIds = mutableSetOf<String>()
             for (event in localEvents) {
-                val docId = "${uid}_${event.eventId}"
+                // 캘린더+일정+회차 시작 시각으로 문서 ID를 만들어 반복 일정 회차끼리 겹치지 않게 합니다.
+                val docId = "${uid}_${event.calendarId}_${event.eventId}_${event.startMillis}"
+                localDocIds.add(docId)
                 val data = mapOf<String, Any?>(
                     "ownerUid" to uid,
                     "ownerName" to ownerName,
+                    "calendarId" to event.calendarId,
                     "eventId" to event.eventId,
                     "title" to event.title.take(MAX_TITLE_LENGTH),
                     "startMillis" to event.startMillis,
@@ -117,9 +123,10 @@ class CalendarSyncWorker(
                 )
                 ops.add(SyncOp(delete = false, docId = docId, data = data))
             }
+            // 로컬에 없는 문서(삭제된 일정, 선택 해제한 캘린더, 조회 범위를 벗어난 일정,
+            // 구버전 문서 ID 형식)는 서버에서 정리합니다.
             for (doc in existingMine) {
-                val eventId = doc.getLong("eventId")
-                if (eventId == null || eventId !in localEventIds) {
+                if (doc.id !in localDocIds) {
                     ops.add(SyncOp(delete = true, docId = doc.id, data = null))
                 }
             }
