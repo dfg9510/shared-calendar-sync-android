@@ -37,8 +37,11 @@ data class MainUiState(
     val selectedCalendarIds: Set<Long> = emptySet(),
     val calendarSelectionSaved: Boolean = false,
     val memberColors: Map<String, Int> = emptyMap(),
+    val hiddenMemberUids: Set<String> = emptySet(),
     val autoSyncEnabled: Boolean = true,
     val lastSyncAt: Long = 0L,
+    val lastSyncSuccess: Boolean? = null,
+    val lastSyncError: String = "",
     val nickname: String = "",
     val busy: Boolean = false,
     val message: String? = null
@@ -56,8 +59,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedCalendarIds = prefs.selectedCalendarIds,
             calendarSelectionSaved = prefs.calendarSelectionSaved,
             memberColors = prefs.memberColors,
+            hiddenMemberUids = prefs.hiddenMemberUids,
             autoSyncEnabled = prefs.autoSyncEnabled,
             lastSyncAt = prefs.lastSyncAt,
+            lastSyncSuccess = prefs.lastSyncSuccess,
+            lastSyncError = prefs.lastSyncError,
             nickname = prefs.nickname
         )
     )
@@ -86,6 +92,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (prefs.accountUid.isNotEmpty() && prefs.accountUid != user.uid) {
                 prefs.selectedGroupId = ""
                 prefs.lastSyncAt = 0L
+                prefs.lastSyncSuccess = null
+                prefs.lastSyncError = ""
             }
             prefs.accountUid = user.uid
             if (prefs.nickname.isEmpty()) {
@@ -101,8 +109,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectedCalendarIds = prefs.selectedCalendarIds,
                     calendarSelectionSaved = prefs.calendarSelectionSaved,
                     memberColors = prefs.memberColors,
+                    hiddenMemberUids = prefs.hiddenMemberUids,
                     autoSyncEnabled = prefs.autoSyncEnabled,
-                    lastSyncAt = prefs.lastSyncAt
+                    lastSyncAt = prefs.lastSyncAt,
+                    lastSyncSuccess = prefs.lastSyncSuccess,
+                    lastSyncError = prefs.lastSyncError
                 )
             }
             if (groupId != null) {
@@ -152,7 +163,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedCalendarIds = selectedIds,
                 calendarSelectionSaved = prefs.calendarSelectionSaved,
                 memberColors = prefs.memberColors,
+                hiddenMemberUids = prefs.hiddenMemberUids,
                 lastSyncAt = prefs.lastSyncAt,
+                lastSyncSuccess = prefs.lastSyncSuccess,
+                lastSyncError = prefs.lastSyncError,
                 autoSyncEnabled = prefs.autoSyncEnabled
             )
         }
@@ -399,6 +413,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(memberColors = prefs.memberColors) }
     }
 
+    /** 범례에서 멤버 일정을 켜고 끕니다. 숨긴 멤버는 이 기기에만 저장됩니다. */
+    fun toggleMemberVisibility(uid: String) {
+        val hidden = uid !in prefs.hiddenMemberUids
+        prefs.setMemberHidden(uid, hidden)
+        _uiState.update { it.copy(hiddenMemberUids = prefs.hiddenMemberUids) }
+    }
+
     fun setAutoSync(enabled: Boolean) {
         prefs.autoSyncEnabled = enabled
         _uiState.update {
@@ -417,15 +438,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun syncNow(silent: Boolean = false) {
         val state = _uiState.value
         if (state.groupId == null) {
-            postMessage("먼저 그룹에 참여해 주세요.")
+            recordSyncFailure("먼저 그룹에 참여해 주세요.")
             return
         }
         if (!state.calendarSelectionSaved) {
-            postMessage("공유할 캘린더를 먼저 선택해 저장해 주세요.")
+            recordSyncFailure("공유할 캘린더를 먼저 선택해 저장해 주세요.")
             return
         }
         if (!CalendarReader.hasPermission(appContext)) {
-            postMessage("캘린더 읽기 권한을 먼저 허용해 주세요.")
+            recordSyncFailure("캘린더 읽기 권한을 먼저 허용해 주세요.")
             return
         }
         viewModelScope.launch {
@@ -436,18 +457,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     outcome.skippedReason != null -> "동기화를 건너뛰었습니다: ${outcome.skippedReason}"
                     else -> "동기화 완료 (${outcome.uploaded}개 일정 반영, ${outcome.deleted}개 정리)"
                 }
+                // performSync가 이미 결과를 기록했으므로 저장된 상태를 그대로 반영합니다.
                 _uiState.update {
                     it.copy(
                         busy = false,
                         lastSyncAt = prefs.lastSyncAt,
+                        lastSyncSuccess = prefs.lastSyncSuccess,
+                        lastSyncError = prefs.lastSyncError,
                         message = if (silent && outcome.skippedReason == null) it.message else msg
                     )
                 }
             } catch (e: Exception) {
+                val reason = friendlyMessage(e, "잠시 후 다시 시도해 주세요.")
+                prefs.recordSyncResult(success = false, error = reason)
                 _uiState.update {
-                    it.copy(busy = false, message = "동기화 실패: ${friendlyMessage(e, "잠시 후 다시 시도해 주세요.")}")
+                    it.copy(
+                        busy = false,
+                        lastSyncAt = prefs.lastSyncAt,
+                        lastSyncSuccess = false,
+                        lastSyncError = reason,
+                        message = "동기화 실패: $reason"
+                    )
                 }
             }
+        }
+    }
+
+    /** 동기화를 시작도 못 한 경우를 실패 상태로 기록하고 이유를 보여줍니다. */
+    private fun recordSyncFailure(reason: String) {
+        prefs.recordSyncResult(success = false, error = reason)
+        _uiState.update {
+            it.copy(
+                lastSyncAt = prefs.lastSyncAt,
+                lastSyncSuccess = false,
+                lastSyncError = reason,
+                message = reason
+            )
         }
     }
 

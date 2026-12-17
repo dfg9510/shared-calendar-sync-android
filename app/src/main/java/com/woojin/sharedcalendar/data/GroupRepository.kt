@@ -313,6 +313,10 @@ class GroupRepository {
                         allDay = d.getBoolean("allDay") ?: false
                     )
                 }.orEmpty()
+                    // 중복 방지: 문서 ID가 같거나 같은 일정(멤버+캘린더+일정+시작 시각)이
+                    // 겹쳐 들어와도 화면에는 한 번만 보여줍니다.
+                    .distinctBy { it.docId }
+                    .distinctBy { listOf(it.ownerUid, it.calendarId, it.eventId, it.startMillis) }
                 onData(events)
             }
     }

@@ -86,6 +86,53 @@ class AppPreferences(context: Context) {
             prefs.edit().putLong(KEY_LAST_SYNC, value).apply()
         }
 
+    /** 마지막 동기화 성공 여부. 아직 동기화한 적 없으면 null입니다. */
+    var lastSyncSuccess: Boolean?
+        get() = when (prefs.getString(KEY_LAST_SYNC_STATUS, "")) {
+            "success" -> true
+            "failure" -> false
+            else -> null
+        }
+        set(value) {
+            prefs.edit()
+                .putString(
+                    KEY_LAST_SYNC_STATUS,
+                    when (value) {
+                        true -> "success"
+                        false -> "failure"
+                        null -> ""
+                    }
+                )
+                .apply()
+        }
+
+    /** 마지막 동기화가 실패했을 때의 이유(성공 시 빈 문자열). */
+    var lastSyncError: String
+        get() = prefs.getString(KEY_LAST_SYNC_ERROR, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_LAST_SYNC_ERROR, value).apply()
+        }
+
+    /** 동기화 1회의 결과를 시각·성공 여부·실패 이유와 함께 기록합니다. */
+    fun recordSyncResult(success: Boolean, error: String = "", atMillis: Long = System.currentTimeMillis()) {
+        prefs.edit()
+            .putLong(KEY_LAST_SYNC, atMillis)
+            .putString(KEY_LAST_SYNC_STATUS, if (success) "success" else "failure")
+            .putString(KEY_LAST_SYNC_ERROR, if (success) "" else error)
+            .apply()
+    }
+
+    /** 범례에서 꺼 둔(숨긴) 멤버 uid 집합. 이 기기에만 저장됩니다. */
+    var hiddenMemberUids: Set<String>
+        get() = prefs.getStringSet(KEY_HIDDEN_MEMBERS, emptySet()).orEmpty().toSet()
+        set(value) {
+            prefs.edit().putStringSet(KEY_HIDDEN_MEMBERS, value).apply()
+        }
+
+    fun setMemberHidden(uid: String, hidden: Boolean) {
+        hiddenMemberUids = if (hidden) hiddenMemberUids + uid else hiddenMemberUids - uid
+    }
+
     var accountUid: String
         get() = prefs.getString(KEY_ACCOUNT_UID, "") ?: ""
         set(value) {
@@ -137,5 +184,8 @@ class AppPreferences(context: Context) {
         const val KEY_LAST_SYNC = "last_sync_at"
         const val KEY_ACCOUNT_UID = "account_uid"
         const val KEY_MEMBER_COLORS = "member_colors"
+        const val KEY_LAST_SYNC_STATUS = "last_sync_status"
+        const val KEY_LAST_SYNC_ERROR = "last_sync_error"
+        const val KEY_HIDDEN_MEMBERS = "hidden_member_uids"
     }
 }

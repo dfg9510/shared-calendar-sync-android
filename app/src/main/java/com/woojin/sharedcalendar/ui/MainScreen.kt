@@ -6,15 +6,20 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +32,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Settings
@@ -57,7 +64,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -89,9 +98,10 @@ import java.util.Locale
  * 앱의 유일한 화면 흐름.
  *  1) 로그인 / 회원가입 (AuthScreen)
  *  2) 그룹 만들기 / 초대코드로 참여 (GroupSetupScreen)
- *  3) 메인 (HomeScreen): 월간 캘린더 + 선택한 날짜 일정 + 지금 바로 동기화
+ *  3) 메인 (HomeScreen): 월간 캘린더(여러 날 일정은 연속 바) + 범례/검색 + 동기화 상태
+ *     - 날짜 상세는 날짜를 눌렀을 때만 아래에 나타납니다.
  *     - 공유할 캘린더 선택은 처음 한 번만 메인에 보이고, 저장하면 숨겨집니다.
- *  4) 설정 (SettingsScreen): 공유 캘린더 수정, 자동 동기화, 멤버별 색상, 공유 해제/그룹 나가기
+ *  4) 설정 (SettingsScreen): 초대코드, 공유 캘린더 수정, 자동 동기화, 멤버별 색상, 공유 해제/그룹 나가기
  */
 @Composable
 fun MainScreen(viewModel: MainViewModel = viewModel()) {
@@ -453,15 +463,24 @@ private fun MonthHome(
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
     val group = state.group
     val today = remember { LocalDate.now() }
     var displayedMonth by remember { mutableStateOf(YearMonth.from(today)) }
     var selectedDate by remember { mutableStateOf(today) }
+    // 날짜 상세는 처음에는 숨겨 두고, 날짜를 눌렀을 때만 보여줍니다(같은 날짜를 다시 누르면 숨김).
+    var showDayDetail by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
-    val eventsByDate = remember(state.events) {
+    // 범례에서 꺼 둔 멤버의 일정은 숨기고, 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다.
+    val visibleEvents = remember(state.events, state.hiddenMemberUids) {
+        state.events
+            .distinctBy { it.docId }
+            .distinctBy { listOf(it.ownerUid, it.calendarId, it.eventId, it.startMillis) }
+            .filter { it.ownerUid !in state.hiddenMemberUids }
+    }
+    val eventsByDate = remember(visibleEvents) {
         val map = mutableMapOf<LocalDate, MutableList<SharedEvent>>()
-        for (event in state.events) {
+        for (event in visibleEvents) {
             for (date in eventDates(event)) {
                 map.getOrPut(date) { mutableListOf() }.add(event)
             }
@@ -469,56 +488,60 @@ private fun MonthHome(
         map
     }
     val selectedEvents = eventsByDate[selectedDate].orEmpty()
-        .sortedWith(compareBy({ !it.allDay }, { it.startMillis }))
+        .sortedWith(compareBy({ !it.allDay }, { it.startMillis }, { it.title }))
+    val searchResults = remember(visibleEvents, searchQuery) {
+        val query = searchQuery.trim()
+        if (query.isEmpty()) {
+            emptyList()
+        } else {
+            visibleEvents
+                .filter { it.title.contains(query, ignoreCase = true) }
+                .sortedWith(compareBy({ it.startMillis }, { it.title }))
+                .take(50)
+        }
+    }
+    val memberUids = group?.members?.takeIf { it.isNotEmpty() }
+        ?: state.events.map { it.ownerUid }.distinct()
+
+    fun selectDate(date: LocalDate, forceOpenDetail: Boolean) {
+        if (!forceOpenDetail && date == selectedDate && showDayDetail) {
+            showDayDetail = false
+        } else {
+            selectedDate = date
+            displayedMonth = YearMonth.from(date)
+            showDayDetail = true
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 상단 바
-        Column(
+        // 상단 바 (초대코드는 설정으로 옮겼습니다)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = group?.name ?: "공유 캘린더",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "내 닉네임: ${state.nickname.ifBlank { "-" }} · 멤버 ${group?.members?.size ?: 0}명",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(imageVector = Icons.Filled.Settings, contentDescription = "설정")
-                }
-                TextButton(onClick = { viewModel.signOut() }) {
-                    Text("로그아웃")
-                }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = group?.name ?: "공유 캘린더",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "내 닉네임: ${state.nickname.ifBlank { "-" }} · 멤버 ${group?.members?.size ?: 0}명",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            val inviteCode = group?.inviteCode.orEmpty()
-            if (inviteCode.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "초대코드 $inviteCode",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    TextButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(inviteCode))
-                            viewModel.postMessage("초대코드 $inviteCode 를 복사했습니다.")
-                        }
-                    ) {
-                        Text("복사")
-                    }
-                }
+            IconButton(onClick = onOpenSettings) {
+                Icon(imageVector = Icons.Filled.Settings, contentDescription = "설정")
+            }
+            TextButton(onClick = { viewModel.signOut() }) {
+                Text("로그아웃")
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -539,72 +562,247 @@ private fun MonthHome(
                 }
             }
 
+            // 동기화 상태 + 지금 바로 동기화(기존 대비 절반 크기)
             item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "마지막 동기화: ${formatLastSync(state.lastSyncAt)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
+                Column {
+                    SyncStatusLine(
+                        state = state,
+                        onRetryClick = { viewModel.syncNow() }
                     )
-                    Button(
-                        onClick = { viewModel.syncNow() },
-                        enabled = !state.busy && state.calendarSelectionSaved && state.hasCalendarPermission
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
                     ) {
-                        if (state.busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        } else {
-                            Text("지금 바로 동기화")
+                        Button(
+                            onClick = { viewModel.syncNow() },
+                            enabled = !state.busy && state.calendarSelectionSaved && state.hasCalendarPermission,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth(0.5f)
+                                .height(36.dp)
+                        ) {
+                            if (state.busy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Text("지금 바로 동기화", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 }
             }
 
+            // 멤버 범례: 눌러서 특정 멤버 일정만 켜고 끕니다.
+            if (memberUids.isNotEmpty()) {
+                item {
+                    MemberLegend(
+                        memberUids = memberUids,
+                        memberNames = group?.memberNames ?: emptyMap(),
+                        events = state.events,
+                        memberColors = state.memberColors,
+                        hiddenMemberUids = state.hiddenMemberUids,
+                        onToggle = { uid -> viewModel.toggleMemberVisibility(uid) }
+                    )
+                }
+            }
+
+            // 일정 검색
             item {
-                MonthCalendar(
-                    displayedMonth = displayedMonth,
-                    selectedDate = selectedDate,
-                    today = today,
-                    eventsByDate = eventsByDate,
-                    memberColors = state.memberColors,
-                    onMonthChange = { displayedMonth = it },
-                    onDateSelect = { date ->
-                        selectedDate = date
-                        displayedMonth = YearMonth.from(date)
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = { Text("일정 검색") },
+                    placeholder = { Text("제목으로 찾기") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(imageVector = Icons.Filled.Search, contentDescription = "검색")
                     },
-                    onTodayClick = {
-                        selectedDate = today
-                        displayedMonth = YearMonth.from(today)
-                    }
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(imageVector = Icons.Filled.Close, contentDescription = "검색 지우기")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
-            item {
-                Text(
-                    text = selectedDate.format(FULL_DATE_FORMAT),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
-            if (selectedEvents.isEmpty()) {
+            if (searchQuery.isNotBlank()) {
                 item {
                     Text(
-                        text = "이 날은 공유된 일정이 없어요.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "검색 결과 ${searchResults.size}개",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
                     )
                 }
+                if (searchResults.isEmpty()) {
+                    item {
+                        Text(
+                            text = "찾는 일정이 없어요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    items(items = searchResults, key = { "search-${it.docId}" }) { event ->
+                        DayEventRow(
+                            event = event,
+                            memberNames = group?.memberNames ?: emptyMap(),
+                            memberColors = state.memberColors,
+                            showDate = true,
+                            onClick = {
+                                searchQuery = ""
+                                selectDate(eventStartDate(event), forceOpenDetail = true)
+                            }
+                        )
+                    }
+                }
             } else {
-                items(items = selectedEvents, key = { it.docId }) { event ->
-                    DayEventRow(
-                        event = event,
-                        memberNames = group?.memberNames ?: emptyMap(),
-                        memberColors = state.memberColors
+                item {
+                    MonthCalendar(
+                        displayedMonth = displayedMonth,
+                        selectedDate = selectedDate,
+                        today = today,
+                        events = visibleEvents,
+                        eventsByDate = eventsByDate,
+                        memberColors = state.memberColors,
+                        onMonthChange = { displayedMonth = it },
+                        onDateSelect = { date -> selectDate(date, forceOpenDetail = false) },
+                        onMoreClick = { date -> selectDate(date, forceOpenDetail = true) },
+                        onTodayClick = {
+                            selectedDate = today
+                            displayedMonth = YearMonth.from(today)
+                            showDayDetail = false
+                        }
+                    )
+                }
+
+                // 날짜 상세: 날짜를 눌렀을 때만 노출합니다.
+                if (showDayDetail) {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = selectedDate.format(FULL_DATE_FORMAT),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(top = 4.dp)
+                            )
+                            TextButton(onClick = { showDayDetail = false }) {
+                                Text("닫기")
+                            }
+                        }
+                    }
+                    if (selectedEvents.isEmpty()) {
+                        item {
+                            Text(
+                                text = "이 날은 공유된 일정이 없어요.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(items = selectedEvents, key = { it.docId }) { event ->
+                            DayEventRow(
+                                event = event,
+                                memberNames = group?.memberNames ?: emptyMap(),
+                                memberColors = state.memberColors
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 마지막 동기화 시각과 성공/실패 상태. 실패하면 이유와 재시도 버튼을 보여줍니다. */
+@Composable
+private fun SyncStatusLine(state: MainUiState, onRetryClick: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val statusText = when (state.lastSyncSuccess) {
+            true -> "마지막 동기화: ${formatLastSync(state.lastSyncAt)} · 성공"
+            false -> "마지막 동기화: ${formatLastSync(state.lastSyncAt)} · 실패" +
+                if (state.lastSyncError.isNotBlank()) " (${state.lastSyncError})" else ""
+            null -> "아직 동기화한 적이 없어요."
+        }
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.bodySmall,
+            color = when (state.lastSyncSuccess) {
+                true -> MaterialTheme.colorScheme.primary
+                false -> MaterialTheme.colorScheme.error
+                null -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.weight(1f)
+        )
+        if (state.lastSyncSuccess == false) {
+            TextButton(onClick = onRetryClick, enabled = !state.busy) {
+                Text("재시도")
+            }
+        }
+    }
+}
+
+/** 멤버별 색상 범례. 칩을 누르면 그 멤버 일정을 켜고 끕니다. */
+@Composable
+private fun MemberLegend(
+    memberUids: List<String>,
+    memberNames: Map<String, String>,
+    events: List<SharedEvent>,
+    memberColors: Map<String, Int>,
+    hiddenMemberUids: Set<String>,
+    onToggle: (String) -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+    ) {
+        memberUids.forEach { uid ->
+            val name = memberNames[uid]?.takeIf { it.isNotBlank() }
+                ?: events.firstOrNull { it.ownerUid == uid }?.ownerName?.ifBlank { null }
+                ?: "멤버"
+            val hidden = uid in hiddenMemberUids
+            val color = memberColor(uid, memberColors)
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (hidden) {
+                    MaterialTheme.colorScheme.surfaceVariant
+                } else {
+                    color.copy(alpha = 0.15f)
+                },
+                modifier = Modifier
+                    .alpha(if (hidden) 0.55f else 1f)
+                    .clickable { onToggle(uid) }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(color)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (hidden) "$name 숨김" else name,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (hidden) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            color
+                        }
                     )
                 }
             }
@@ -614,6 +812,7 @@ private fun MonthHome(
 
 // -------------------------------------------------------------------------
 // 월간 캘린더 (네이버 캘린더 참고: 흰 배경, 일요일 빨강/토요일 파랑, 오늘 초록 표시)
+// 여러 날 일정은 날짜 셀을 가로지르는 연속 바(bar)로 표시합니다.
 // -------------------------------------------------------------------------
 
 @Composable
@@ -621,10 +820,12 @@ private fun MonthCalendar(
     displayedMonth: YearMonth,
     selectedDate: LocalDate,
     today: LocalDate,
+    events: List<SharedEvent>,
     eventsByDate: Map<LocalDate, List<SharedEvent>>,
     memberColors: Map<String, Int>,
     onMonthChange: (YearMonth) -> Unit,
     onDateSelect: (LocalDate) -> Unit,
+    onMoreClick: (LocalDate) -> Unit,
     onTodayClick: () -> Unit
 ) {
     val firstDay = displayedMonth.atDay(1)
@@ -634,7 +835,29 @@ private fun MonthCalendar(
     val weekCount = (leadingBlanks + displayedMonth.lengthOfMonth() + 6) / 7
     val weekdayLabels = listOf("일", "월", "화", "수", "목", "금", "토")
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            // 좌우 스와이프로 월 이동
+            .pointerInput(displayedMonth) {
+                var totalDrag = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { totalDrag = 0f },
+                    onHorizontalDrag = { change, dragAmount ->
+                        totalDrag += dragAmount
+                        change.consume()
+                    },
+                    onDragEnd = {
+                        when {
+                            totalDrag > 80f -> onMonthChange(displayedMonth.minusMonths(1))
+                            totalDrag < -80f -> onMonthChange(displayedMonth.plusMonths(1))
+                        }
+                        totalDrag = 0f
+                    },
+                    onDragCancel = { totalDrag = 0f }
+                )
+            }
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { onMonthChange(displayedMonth.minusMonths(1)) }) {
                 Icon(imageVector = Icons.Filled.ChevronLeft, contentDescription = "이전 달")
@@ -675,96 +898,274 @@ private fun MonthCalendar(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         for (week in 0 until weekCount) {
-            Row(modifier = Modifier.fillMaxWidth()) {
-                for (dayIndex in 0 until 7) {
-                    val date = gridStart.plusDays((week * 7 + dayIndex).toLong())
-                    DayCell(
-                        date = date,
-                        inDisplayedMonth = YearMonth.from(date) == displayedMonth,
-                        isToday = date == today,
-                        isSelected = date == selectedDate,
-                        events = eventsByDate[date].orEmpty(),
-                        memberColors = memberColors,
-                        onClick = { onDateSelect(date) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+            WeekRow(
+                weekStart = gridStart.plusDays((week * 7).toLong()),
+                displayedMonth = displayedMonth,
+                selectedDate = selectedDate,
+                today = today,
+                events = events,
+                eventsByDate = eventsByDate,
+                memberColors = memberColors,
+                onDateSelect = onDateSelect,
+                onMoreClick = onMoreClick
+            )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
 }
 
+/** 한 주에 걸쳐 이어지는 여러 날 일정의 구간(주 단위로 잘린 조각) */
+private data class MultiDaySegment(
+    val event: SharedEvent,
+    val startCol: Int,
+    val endCol: Int,
+    val isEventStart: Boolean,
+    val isEventEnd: Boolean,
+    val lane: Int
+)
+
 @Composable
-private fun DayCell(
-    date: LocalDate,
-    inDisplayedMonth: Boolean,
-    isToday: Boolean,
-    isSelected: Boolean,
+private fun WeekRow(
+    weekStart: LocalDate,
+    displayedMonth: YearMonth,
+    selectedDate: LocalDate,
+    today: LocalDate,
     events: List<SharedEvent>,
+    eventsByDate: Map<LocalDate, List<SharedEvent>>,
     memberColors: Map<String, Int>,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    onDateSelect: (LocalDate) -> Unit,
+    onMoreClick: (LocalDate) -> Unit
 ) {
-    val dateColor = when {
-        !inDisplayedMonth -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-        date.dayOfWeek == DayOfWeek.SUNDAY -> SUNDAY_RED
-        date.dayOfWeek == DayOfWeek.SATURDAY -> SATURDAY_BLUE
-        else -> MaterialTheme.colorScheme.onSurface
+    val weekDates = (0 until 7).map { weekStart.plusDays(it.toLong()) }
+    val weekEnd = weekDates.last()
+
+    // 여러 날 일정을 연속 바로 그리기 위해 주 단위 구간으로 자르고 레인(줄)을 배정합니다.
+    val multiEvents = events
+        .filter { event ->
+            val (start, end) = eventDateRange(event)
+            end.isAfter(start) && !end.isBefore(weekStart) && !start.isAfter(weekEnd)
+        }
+        .sortedWith(
+            compareBy<SharedEvent> { eventStartDate(it) }
+                .thenByDescending { eventDates(it).size }
+                .thenBy { it.title }
+        )
+    val laneEndCols = mutableListOf<Int>()
+    val shownSegments = mutableListOf<MultiDaySegment>()
+    val hiddenMultiCountByDate = mutableMapOf<LocalDate, Int>()
+    for (event in multiEvents) {
+        val (eventStart, eventEnd) = eventDateRange(event)
+        val startCol = maxOf(0, (eventStart.toEpochDay() - weekStart.toEpochDay()).toInt())
+        val endCol = minOf(6, (eventEnd.toEpochDay() - weekStart.toEpochDay()).toInt())
+        var lane = laneEndCols.indexOfFirst { it < startCol }
+        if (lane == -1 && laneEndCols.size < 2) {
+            laneEndCols.add(endCol)
+            lane = laneEndCols.lastIndex
+        }
+        if (lane == -1) {
+            // 레인이 다 차면 '+n개'로 셉니다.
+            for (col in startCol..endCol) {
+                val date = weekDates[col]
+                hiddenMultiCountByDate[date] = (hiddenMultiCountByDate[date] ?: 0) + 1
+            }
+        } else {
+            laneEndCols[lane] = endCol
+            shownSegments.add(
+                MultiDaySegment(
+                    event = event,
+                    startCol = startCol,
+                    endCol = endCol,
+                    isEventStart = eventStart == weekDates[startCol],
+                    isEventEnd = eventEnd == weekDates[endCol],
+                    lane = lane
+                )
+            )
+        }
     }
 
-    Column(
-        modifier = modifier
-            .height(72.dp)
-            .background(
-                if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 2.dp, vertical = 3.dp)
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(if (isToday) MaterialTheme.colorScheme.primary else Color.Transparent)
-                .align(Alignment.CenterHorizontally)
-        ) {
-            Text(
-                text = date.dayOfMonth.toString(),
-                fontSize = 13.sp,
-                fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
-                color = if (isToday) MaterialTheme.colorScheme.onPrimary else dateColor
-            )
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // 날짜 숫자 줄
+        Row(modifier = Modifier.fillMaxWidth()) {
+            weekDates.forEach { date ->
+                val inDisplayedMonth = YearMonth.from(date) == displayedMonth
+                val isToday = date == today
+                val dateColor = when {
+                    !inDisplayedMonth ->
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                    date.dayOfWeek == DayOfWeek.SUNDAY -> SUNDAY_RED
+                    date.dayOfWeek == DayOfWeek.SATURDAY -> SATURDAY_BLUE
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(30.dp)
+                        .background(
+                            if (date == selectedDate) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                Color.Transparent
+                            }
+                        )
+                        .clickable { onDateSelect(date) }
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isToday) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Transparent
+                                }
+                            )
+                    ) {
+                        Text(
+                            text = date.dayOfMonth.toString(),
+                            fontSize = 13.sp,
+                            fontWeight = if (isToday || date == selectedDate) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (isToday) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                dateColor
+                            }
+                        )
+                    }
+                }
+            }
         }
-        Spacer(Modifier.height(2.dp))
-        events.take(2).forEach { event ->
-            Box(
+
+        // 일정 영역: 위쪽 2줄은 여러 날 연속 바, 아래는 하루 일정 칩 + '+n개'
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(78.dp)
+        ) {
+            val cellWidth = maxWidth / 7
+
+            // 선택 날짜 배경 + 빈 영역 클릭
+            Row(modifier = Modifier.fillMaxSize()) {
+                weekDates.forEach { date ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .background(
+                                if (date == selectedDate) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    Color.Transparent
+                                }
+                            )
+                            .clickable { onDateSelect(date) }
+                    )
+                }
+            }
+
+            // 여러 날 일정 연속 바
+            shownSegments.forEach { segment ->
+                val span = segment.endCol - segment.startCol + 1
+                val startInset = if (segment.isEventStart) 2.dp else 0.dp
+                val endInset = if (segment.isEventEnd) 2.dp else 0.dp
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .offset(
+                            x = cellWidth * segment.startCol + startInset,
+                            y = (segment.lane * 16).dp
+                        )
+                        .width(cellWidth * span - startInset - endInset)
+                        .height(14.dp)
+                        .clip(
+                            RoundedCornerShape(
+                                topStart = if (segment.isEventStart) 3.dp else 0.dp,
+                                bottomStart = if (segment.isEventStart) 3.dp else 0.dp,
+                                topEnd = if (segment.isEventEnd) 3.dp else 0.dp,
+                                bottomEnd = if (segment.isEventEnd) 3.dp else 0.dp
+                            )
+                        )
+                        .background(memberColor(segment.event.ownerUid, memberColors))
+                        .clickable { onDateSelect(weekDates[segment.startCol]) }
+                        .padding(horizontal = 4.dp)
+                ) {
+                    if (segment.isEventStart || segment.startCol == 0) {
+                        Text(
+                            text = segment.event.title,
+                            fontSize = 9.sp,
+                            lineHeight = 11.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // 하루 일정 칩과 '+n개'(누르면 그날 전체 목록이 열립니다)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(memberColor(event.ownerUid, memberColors))
-                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                    .offset(y = 34.dp)
             ) {
-                Text(
-                    text = event.title,
-                    fontSize = 9.sp,
-                    lineHeight = 11.sp,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                weekDates.forEach { date ->
+                    val singleEvents = eventsByDate[date].orEmpty()
+                        .filter { event ->
+                            val (start, end) = eventDateRange(event)
+                            !end.isAfter(start)
+                        }
+                        .sortedWith(compareBy({ !it.allDay }, { it.startMillis }, { it.title }))
+                    val shownSingle = singleEvents.take(2)
+                    val overflowCount = (singleEvents.size - shownSingle.size) +
+                        (hiddenMultiCountByDate[date] ?: 0)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 2.dp)
+                    ) {
+                        shownSingle.forEach { event ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(memberColor(event.ownerUid, memberColors))
+                                    .clickable { onDateSelect(date) }
+                                    .padding(horizontal = 3.dp)
+                            ) {
+                                Text(
+                                    text = event.title,
+                                    fontSize = 9.sp,
+                                    lineHeight = 11.sp,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
+                        }
+                        if (overflowCount > 0) {
+                            Text(
+                                text = "+${overflowCount}개",
+                                fontSize = 9.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .clickable { onMoreClick(date) }
+                                    .padding(horizontal = 3.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
             }
-            Spacer(Modifier.height(2.dp))
-        }
-        if (events.size > 2) {
-            Text(
-                text = "+${events.size - 2}",
-                fontSize = 9.sp,
-                lineHeight = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 3.dp)
-            )
         }
     }
 }
@@ -773,16 +1174,32 @@ private fun DayCell(
 private fun DayEventRow(
     event: SharedEvent,
     memberNames: Map<String, String>,
-    memberColors: Map<String, Int>
+    memberColors: Map<String, Int>,
+    showDate: Boolean = false,
+    onClick: (() -> Unit)? = null
 ) {
     val displayName = memberNames[event.ownerUid]?.takeIf { it.isNotBlank() }
         ?: event.ownerName.ifBlank { "멤버" }
     val color = memberColor(event.ownerUid, memberColors)
+    val timeText = if (showDate) {
+        "${eventStartDate(event).format(DATE_FORMAT)} · ${formatEventTime(event)}"
+    } else {
+        formatEventTime(event)
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClick)
+                } else {
+                    Modifier
+                }
+            )
             .padding(vertical = 4.dp)
     ) {
         Box(
@@ -802,7 +1219,7 @@ private fun DayEventRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = formatEventTime(event),
+                text = timeText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -836,6 +1253,7 @@ private fun SettingsScreen(
     onStopSharingClick: () -> Unit,
     onLeaveClick: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -859,6 +1277,44 @@ private fun SettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
+            // 초대코드는 메인에서 설정으로 옮겼습니다.
+            item {
+                Column {
+                    SettingsSectionTitle("초대코드")
+                    val inviteCode = state.group?.inviteCode.orEmpty()
+                    if (inviteCode.isEmpty()) {
+                        Text(
+                            text = "초대코드를 불러오는 중입니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = inviteCode,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(inviteCode))
+                                    viewModel.postMessage("초대코드 $inviteCode 를 복사했습니다.")
+                                }
+                            ) {
+                                Text("복사")
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "친구에게 이 코드를 알려 주면 같은 그룹에 참여할 수 있어요.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             item {
                 CalendarSelectionCard(
                     state = state,
@@ -885,10 +1341,9 @@ private fun SettingsScreen(
                         )
                     }
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "마지막 동기화: ${formatLastSync(state.lastSyncAt)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    SyncStatusLine(
+                        state = state,
+                        onRetryClick = { viewModel.syncNow() }
                     )
                 }
             }
@@ -1177,24 +1632,31 @@ private fun memberColor(uid: String, chosenColors: Map<String, Int>): Color {
     return Color(chosenColors[uid] ?: defaultMemberColorArgb(uid))
 }
 
-/** 일정이 걸쳐 있는 날짜들(종일 일정은 UTC 자정 기준, 종료일은 제외) */
-private fun eventDates(event: SharedEvent): List<LocalDate> {
-    val startDate: LocalDate
-    val lastDate: LocalDate
-    if (event.allDay) {
-        startDate = Instant.ofEpochMilli(event.startMillis).atZone(ZoneOffset.UTC).toLocalDate()
+/** 일정의 시작일과 마지막 날(종일 일정은 UTC 자정 기준, 종료일은 제외) */
+private fun eventDateRange(event: SharedEvent): Pair<LocalDate, LocalDate> {
+    return if (event.allDay) {
+        val startDate = Instant.ofEpochMilli(event.startMillis).atZone(ZoneOffset.UTC).toLocalDate()
         val lastMillis = (event.endMillis - 1L).coerceAtLeast(event.startMillis)
-        lastDate = Instant.ofEpochMilli(lastMillis).atZone(ZoneOffset.UTC).toLocalDate()
+        val lastDate = Instant.ofEpochMilli(lastMillis).atZone(ZoneOffset.UTC).toLocalDate()
+        startDate to maxOf(startDate, lastDate)
     } else {
         val zone = ZoneId.systemDefault()
-        startDate = Instant.ofEpochMilli(event.startMillis).atZone(zone).toLocalDate()
+        val startDate = Instant.ofEpochMilli(event.startMillis).atZone(zone).toLocalDate()
         val lastMillis = if (event.endMillis > event.startMillis) {
             event.endMillis - 1L
         } else {
             event.startMillis
         }
-        lastDate = Instant.ofEpochMilli(lastMillis).atZone(zone).toLocalDate()
+        val lastDate = Instant.ofEpochMilli(lastMillis).atZone(zone).toLocalDate()
+        startDate to maxOf(startDate, lastDate)
     }
+}
+
+private fun eventStartDate(event: SharedEvent): LocalDate = eventDateRange(event).first
+
+/** 일정이 걸쳐 있는 날짜들 */
+private fun eventDates(event: SharedEvent): List<LocalDate> {
+    val (startDate, lastDate) = eventDateRange(event)
     if (!lastDate.isAfter(startDate)) return listOf(startDate)
     val dates = mutableListOf<LocalDate>()
     var date = startDate

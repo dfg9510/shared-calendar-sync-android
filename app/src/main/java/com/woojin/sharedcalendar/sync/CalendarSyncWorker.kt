@@ -51,6 +51,10 @@ class CalendarSyncWorker(
             Result.success()
         } catch (e: Exception) {
             Log.w(TAG, "sync failed (attempt ${runAttemptCount + 1})", e)
+            AppPreferences(applicationContext).recordSyncResult(
+                success = false,
+                error = e.localizedMessage ?: "동기화에 실패했습니다."
+            )
             if (runAttemptCount < MAX_RETRY) Result.retry() else Result.failure()
         }
     }
@@ -76,12 +80,20 @@ class CalendarSyncWorker(
             val groupId = prefs.selectedGroupId
             val uid = FirebaseAuth.getInstance().currentUser?.uid
 
-            if (uid == null) return@withContext SyncOutcome(skippedReason = "로그인이 필요합니다.")
-            if (groupId.isEmpty()) return@withContext SyncOutcome(skippedReason = "참여 중인 그룹이 없습니다.")
+            if (uid == null) {
+                prefs.recordSyncResult(success = false, error = "로그인이 필요합니다.")
+                return@withContext SyncOutcome(skippedReason = "로그인이 필요합니다.")
+            }
+            if (groupId.isEmpty()) {
+                prefs.recordSyncResult(success = false, error = "참여 중인 그룹이 없습니다.")
+                return@withContext SyncOutcome(skippedReason = "참여 중인 그룹이 없습니다.")
+            }
             if (!prefs.calendarSelectionSaved) {
+                prefs.recordSyncResult(success = false, error = "공유할 캘린더가 선택되지 않았습니다.")
                 return@withContext SyncOutcome(skippedReason = "공유할 캘린더가 선택되지 않았습니다.")
             }
             if (!CalendarReader.hasPermission(appContext)) {
+                prefs.recordSyncResult(success = false, error = "캘린더 읽기 권한이 없습니다.")
                 return@withContext SyncOutcome(skippedReason = "캘린더 읽기 권한이 없습니다.")
             }
 
@@ -106,7 +118,11 @@ class CalendarSyncWorker(
             // 쓸 작업과 지울 작업을 모아 400개 단위로 나눠 batch 커밋합니다.
             val ops = mutableListOf<SyncOp>()
             val localDocIds = mutableSetOf<String>()
-            for (event in localEvents) {
+            // 같은 일정이 중복 조회돼도 문서 ID가 같으므로 한 번만 씁니다(중복 방지).
+            val uniqueLocalEvents = localEvents.distinctBy {
+                "${uid}_${it.calendarId}_${it.eventId}_${it.startMillis}"
+            }
+            for (event in uniqueLocalEvents) {
                 // 캘린더+일정+회차 시작 시각으로 문서 ID를 만들어 반복 일정 회차끼리 겹치지 않게 합니다.
                 val docId = "${uid}_${event.calendarId}_${event.eventId}_${event.startMillis}"
                 localDocIds.add(docId)
@@ -150,7 +166,7 @@ class CalendarSyncWorker(
                 }
             }
 
-            prefs.lastSyncAt = now
+            prefs.recordSyncResult(success = true, atMillis = now)
             SyncOutcome(uploaded = uploaded, deleted = deleted)
         }
     }
