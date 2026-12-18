@@ -470,6 +470,8 @@ private fun MonthHome(
     // 날짜 상세는 처음에는 숨겨 두고, 날짜를 눌렀을 때만 보여줍니다(같은 날짜를 다시 누르면 숨김).
     var showDayDetail by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    // 일정 검색 영역은 상단 돋보기 아이콘을 눌렀을 때만 노출합니다.
+    var showSearch by remember { mutableStateOf(false) }
 
     // 범례에서 꺼 둔 멤버의 일정은 숨기고, 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다.
     val visibleEvents = remember(state.events, state.hiddenMemberUids) {
@@ -536,6 +538,15 @@ private fun MonthHome(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            // 돋보기 아이콘: 설정 아이콘 왼쪽에 같은 크기로 두고, 누르면 검색 영역을 켜고 끕니다.
+            IconButton(
+                onClick = {
+                    showSearch = !showSearch
+                    if (!showSearch) searchQuery = ""
+                }
+            ) {
+                Icon(imageVector = Icons.Filled.Search, contentDescription = "검색")
             }
             IconButton(onClick = onOpenSettings) {
                 Icon(imageVector = Icons.Filled.Settings, contentDescription = "설정")
@@ -610,29 +621,31 @@ private fun MonthHome(
                 }
             }
 
-            // 일정 검색
-            item {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    label = { Text("일정 검색") },
-                    placeholder = { Text("제목으로 찾기") },
-                    singleLine = true,
-                    leadingIcon = {
-                        Icon(imageVector = Icons.Filled.Search, contentDescription = "검색")
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(imageVector = Icons.Filled.Close, contentDescription = "검색 지우기")
+            // 일정 검색 (돋보기 아이콘을 눌렀을 때만 노출, 닫으면 검색어도 비웁니다)
+            if (showSearch) {
+                item {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text("일정 검색") },
+                        placeholder = { Text("제목으로 찾기") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Filled.Search, contentDescription = "검색")
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(imageVector = Icons.Filled.Close, contentDescription = "검색 지우기")
+                                }
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
-            if (searchQuery.isNotBlank()) {
+            if (showSearch && searchQuery.isNotBlank()) {
                 item {
                     Text(
                         text = "검색 결과 ${searchResults.size}개",
@@ -657,6 +670,7 @@ private fun MonthHome(
                             showDate = true,
                             onClick = {
                                 searchQuery = ""
+                                showSearch = false
                                 selectDate(eventStartDate(event), forceOpenDetail = true)
                             }
                         )
