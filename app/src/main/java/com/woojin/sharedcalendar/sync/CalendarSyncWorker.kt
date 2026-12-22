@@ -126,7 +126,7 @@ class CalendarSyncWorker(
                 // 캘린더+일정+회차 시작 시각으로 문서 ID를 만들어 반복 일정 회차끼리 겹치지 않게 합니다.
                 val docId = "${uid}_${event.calendarId}_${event.eventId}_${event.startMillis}"
                 localDocIds.add(docId)
-                val data = mapOf<String, Any?>(
+                val data = mutableMapOf<String, Any?>(
                     "ownerUid" to uid,
                     "ownerName" to ownerName,
                     "calendarId" to event.calendarId,
@@ -135,8 +135,11 @@ class CalendarSyncWorker(
                     "startMillis" to event.startMillis,
                     "endMillis" to event.endMillis,
                     "allDay" to event.allDay,
+                    "isHoliday" to event.isHoliday,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                // 캘린더 기본 색상이 있을 때만 실어 보냅니다(없으면 받는 쪽이 기본 지정 색상 사용).
+                event.calendarColor?.let { data["calendarColor"] = it }
                 ops.add(SyncOp(delete = false, docId = docId, data = data))
             }
             // 로컬에 없는 문서(삭제된 일정, 선택 해제한 캘린더, 조회 범위를 벗어난 일정,

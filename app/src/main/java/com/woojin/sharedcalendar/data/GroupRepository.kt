@@ -33,7 +33,11 @@ data class SharedEvent(
     val title: String = "",
     val startMillis: Long = 0L,
     val endMillis: Long = 0L,
-    val allDay: Boolean = false
+    val allDay: Boolean = false,
+    /** 속한 캘린더의 기본 색상(ARGB). 없거나 구버전 문서면 null입니다. */
+    val calendarColor: Int? = null,
+    /** 공휴일 캘린더 일정인지 여부. 날짜 칸 음영으로만 표시합니다. */
+    val isHoliday: Boolean = false
 )
 
 /**
@@ -310,7 +314,9 @@ class GroupRepository {
                         title = d.getString("title") ?: "(제목 없음)",
                         startMillis = start,
                         endMillis = d.getLong("endMillis") ?: start,
-                        allDay = d.getBoolean("allDay") ?: false
+                        allDay = d.getBoolean("allDay") ?: false,
+                        calendarColor = d.getLong("calendarColor")?.toInt()?.takeIf { it != 0 },
+                        isHoliday = d.getBoolean("isHoliday") ?: false
                     )
                 }.orEmpty()
                     // 중복 방지: 문서 ID가 같거나 같은 일정(멤버+캘린더+일정+시작 시각)이

@@ -474,11 +474,22 @@ private fun MonthHome(
     var showSearch by remember { mutableStateOf(false) }
 
     // 범례에서 꺼 둔 멤버의 일정은 숨기고, 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다.
-    val visibleEvents = remember(state.events, state.hiddenMemberUids) {
+    val dedupedEvents = remember(state.events, state.hiddenMemberUids) {
         state.events
             .distinctBy { it.docId }
             .distinctBy { listOf(it.ownerUid, it.calendarId, it.eventId, it.startMillis) }
             .filter { it.ownerUid !in state.hiddenMemberUids }
+    }
+    // 공휴일 캘린더 일정은 일정 목록/바/검색/상세에 넣지 않고 날짜 칸 음영으로만 표시합니다.
+    val visibleEvents = remember(dedupedEvents) { dedupedEvents.filter { !it.isHoliday } }
+    val holidayNamesByDate = remember(dedupedEvents) {
+        val map = mutableMapOf<LocalDate, MutableSet<String>>()
+        for (event in dedupedEvents.filter { it.isHoliday }) {
+            for (date in eventDates(event)) {
+                map.getOrPut(date) { mutableSetOf() }.add(event.title)
+            }
+        }
+        map.mapValues { it.value.toList() }
     }
     val eventsByDate = remember(visibleEvents) {
         val map = mutableMapOf<LocalDate, MutableList<SharedEvent>>()
@@ -684,6 +695,7 @@ private fun MonthHome(
                         today = today,
                         events = visibleEvents,
                         eventsByDate = eventsByDate,
+                        holidayDates = holidayNamesByDate.keys,
                         memberColors = state.memberColors,
                         onMonthChange = { displayedMonth = it },
                         onDateSelect = { date -> selectDate(date, forceOpenDetail = false) },
@@ -711,6 +723,16 @@ private fun MonthHome(
                             TextButton(onClick = { showDayDetail = false }) {
                                 Text("닫기")
                             }
+                        }
+                    }
+                    holidayNamesByDate[selectedDate]?.let { holidayNames ->
+                        item {
+                            Text(
+                                text = "공휴일 · ${holidayNames.joinToString(", ")}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SUNDAY_RED
+                            )
                         }
                     }
                     if (selectedEvents.isEmpty()) {
@@ -785,7 +807,7 @@ private fun MemberLegend(
                 ?: events.firstOrNull { it.ownerUid == uid }?.ownerName?.ifBlank { null }
                 ?: "멤버"
             val hidden = uid in hiddenMemberUids
-            val color = memberColor(uid, memberColors)
+            val color = memberColor(uid, memberColors, events)
             Surface(
                 shape = RoundedCornerShape(50),
                 color = if (hidden) {
@@ -836,6 +858,7 @@ private fun MonthCalendar(
     today: LocalDate,
     events: List<SharedEvent>,
     eventsByDate: Map<LocalDate, List<SharedEvent>>,
+    holidayDates: Set<LocalDate>,
     memberColors: Map<String, Int>,
     onMonthChange: (YearMonth) -> Unit,
     onDateSelect: (LocalDate) -> Unit,
@@ -919,6 +942,7 @@ private fun MonthCalendar(
                 today = today,
                 events = events,
                 eventsByDate = eventsByDate,
+                holidayDates = holidayDates,
                 memberColors = memberColors,
                 onDateSelect = onDateSelect,
                 onMoreClick = onMoreClick
@@ -946,6 +970,7 @@ private fun WeekRow(
     today: LocalDate,
     events: List<SharedEvent>,
     eventsByDate: Map<LocalDate, List<SharedEvent>>,
+    holidayDates: Set<LocalDate>,
     memberColors: Map<String, Int>,
     onDateSelect: (LocalDate) -> Unit,
     onMoreClick: (LocalDate) -> Unit
@@ -1003,10 +1028,11 @@ private fun WeekRow(
             weekDates.forEach { date ->
                 val inDisplayedMonth = YearMonth.from(date) == displayedMonth
                 val isToday = date == today
+                val isHoliday = date in holidayDates
                 val dateColor = when {
                     !inDisplayedMonth ->
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                    date.dayOfWeek == DayOfWeek.SUNDAY -> SUNDAY_RED
+                    isHoliday || date.dayOfWeek == DayOfWeek.SUNDAY -> SUNDAY_RED
                     date.dayOfWeek == DayOfWeek.SATURDAY -> SATURDAY_BLUE
                     else -> MaterialTheme.colorScheme.onSurface
                 }
@@ -1016,10 +1042,10 @@ private fun WeekRow(
                         .weight(1f)
                         .height(30.dp)
                         .background(
-                            if (date == selectedDate) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                Color.Transparent
+                            when {
+                                date == selectedDate -> MaterialTheme.colorScheme.primaryContainer
+                                isHoliday -> HOLIDAY_SHADE
+                                else -> Color.Transparent
                             }
                         )
                         .clickable { onDateSelect(date) }
@@ -1072,10 +1098,10 @@ private fun WeekRow(
                             .weight(1f)
                             .fillMaxHeight()
                             .background(
-                                if (date == selectedDate) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    Color.Transparent
+                                when {
+                                    date == selectedDate -> MaterialTheme.colorScheme.primaryContainer
+                                    date in holidayDates -> HOLIDAY_SHADE
+                                    else -> Color.Transparent
                                 }
                             )
                             .clickable { onDateSelect(date) }
@@ -1105,7 +1131,7 @@ private fun WeekRow(
                                 bottomEnd = if (segment.isEventEnd) 3.dp else 0.dp
                             )
                         )
-                        .background(memberColor(segment.event.ownerUid, memberColors))
+                        .background(eventColor(segment.event, memberColors))
                         .clickable { onDateSelect(weekDates[segment.startCol]) }
                         .padding(horizontal = 4.dp)
                 ) {
@@ -1149,7 +1175,7 @@ private fun WeekRow(
                                     .fillMaxWidth()
                                     .height(14.dp)
                                     .clip(RoundedCornerShape(3.dp))
-                                    .background(memberColor(event.ownerUid, memberColors))
+                                    .background(eventColor(event, memberColors))
                                     .clickable { onDateSelect(date) }
                                     .padding(horizontal = 3.dp)
                             ) {
@@ -1194,7 +1220,7 @@ private fun DayEventRow(
 ) {
     val displayName = memberNames[event.ownerUid]?.takeIf { it.isNotBlank() }
         ?: event.ownerName.ifBlank { "멤버" }
-    val color = memberColor(event.ownerUid, memberColors)
+    val color = eventColor(event, memberColors)
     val timeText = if (showDate) {
         "${eventStartDate(event).format(DATE_FORMAT)} · ${formatEventTime(event)}"
     } else {
@@ -1504,7 +1530,7 @@ private fun CalendarRow(
             modifier = Modifier
                 .size(12.dp)
                 .clip(CircleShape)
-                .background(calendarColor(calendar.color))
+                .background(calendarColor(calendar.color ?: DEFAULT_CALENDAR_COLOR_ARGB))
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -1514,6 +1540,13 @@ private fun CalendarRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (calendar.isHoliday) {
+                Text(
+                    text = "공휴일 캘린더 · 일정이 아닌 날짜 칸 음영으로 표시됩니다",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SUNDAY_RED
+                )
+            }
             if (calendar.accountName.isNotBlank()) {
                 Text(
                     text = calendar.accountName,
@@ -1536,7 +1569,7 @@ private fun MemberColorSection(state: MainUiState, viewModel: MainViewModel) {
     Column {
         SettingsSectionTitle("멤버별 색상")
         Text(
-            text = "캘린더에 표시될 멤버 색상을 고르세요. 이 기기에만 저장됩니다.",
+            text = "고르지 않으면 각 캘린더의 기본 색상을 쓰고, 그것도 없으면 기본 지정 색상을 씁니다. 고른 색상은 이 기기에만 저장됩니다.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1554,6 +1587,7 @@ private fun MemberColorSection(state: MainUiState, viewModel: MainViewModel) {
                     ?: state.events.firstOrNull { it.ownerUid == uid }?.ownerName?.ifBlank { null }
                     ?: "멤버"
                 val currentArgb = state.memberColors[uid]
+                    ?: state.events.firstOrNull { it.ownerUid == uid && it.calendarColor != null }?.calendarColor
                     ?: defaultMemberColorArgb(uid)
 
                 Column(modifier = Modifier.padding(vertical = 6.dp)) {
@@ -1614,6 +1648,12 @@ private fun MemberColorSection(state: MainUiState, viewModel: MainViewModel) {
 // -------------------------------------------------------------------------
 
 private val SUNDAY_RED = Color(0xFFE03131)
+
+/** 공휴일 날짜 칸 빨간색 음영 */
+private val HOLIDAY_SHADE = Color(0xFFFFE3E3)
+
+/** 캘린더 기본 색상이 없을 때 쓰는 기본 지정 색상(ARGB) */
+private const val DEFAULT_CALENDAR_COLOR_ARGB: Int = 0xFF03C75A.toInt()
 private val SATURDAY_BLUE = Color(0xFF1971C2)
 
 private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M월 d일 (E)", Locale.KOREAN)
@@ -1642,8 +1682,29 @@ private fun defaultMemberColorArgb(uid: String): Int {
     return MEMBER_COLOR_PALETTE[index]
 }
 
-private fun memberColor(uid: String, chosenColors: Map<String, Int>): Color {
-    return Color(chosenColors[uid] ?: defaultMemberColorArgb(uid))
+/**
+ * 멤버 표시 색상 우선순위:
+ * 1) 설정에서 사용자가 고른 색상
+ * 2) 그 멤버 일정의 캘린더 기본 색상
+ * 3) 기본 지정 색상(uid 해시 팔레트)
+ */
+private fun memberColor(
+    uid: String,
+    chosenColors: Map<String, Int>,
+    events: List<SharedEvent> = emptyList()
+): Color {
+    val argb = chosenColors[uid]
+        ?: events.firstOrNull { it.ownerUid == uid && it.calendarColor != null }?.calendarColor
+        ?: defaultMemberColorArgb(uid)
+    return calendarColor(argb)
+}
+
+/** 일정 표시 색상: 사용자 지정 멤버 색상 > 캘린더 기본 색상 > 기본 지정 색상 */
+private fun eventColor(event: SharedEvent, chosenColors: Map<String, Int>): Color {
+    val argb = chosenColors[event.ownerUid]
+        ?: event.calendarColor
+        ?: defaultMemberColorArgb(event.ownerUid)
+    return calendarColor(argb)
 }
 
 /** 일정의 시작일과 마지막 날(종일 일정은 UTC 자정 기준, 종료일은 제외) */

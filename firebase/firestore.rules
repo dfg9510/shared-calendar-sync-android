@@ -127,7 +127,8 @@ service cloud.firestore {
         // 저장할 수 있는 필드와 형식을 제한합니다. (최소 정보만 저장)
         function validEvent() {
           return request.resource.data.keys().hasOnly([
-              'ownerUid', 'ownerName', 'calendarId', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay', 'updatedAt'
+              'ownerUid', 'ownerName', 'calendarId', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay',
+              'calendarColor', 'isHoliday', 'updatedAt'
             ])
             && request.resource.data.keys().hasAll([
               'ownerUid', 'ownerName', 'eventId', 'title', 'startMillis', 'endMillis', 'allDay'
@@ -141,7 +142,9 @@ service cloud.firestore {
             && request.resource.data.eventId is number
             && request.resource.data.startMillis is number
             && request.resource.data.endMillis is number
-            && request.resource.data.allDay is bool;
+            && request.resource.data.allDay is bool
+            && (!('calendarColor' in request.resource.data) || request.resource.data.calendarColor is number)
+            && (!('isHoliday' in request.resource.data) || request.resource.data.isHoliday is bool);
         }
 
         // 그룹 멤버 누구나 그룹의 공유 일정을 읽을 수 있습니다.

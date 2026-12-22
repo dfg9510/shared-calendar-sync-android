@@ -25,7 +25,10 @@ data class DeviceCalendar(
     val id: Long,
     val displayName: String,
     val accountName: String,
-    val color: Int
+    /** 캘린더 기본 색상(ARGB). 기기에 색상이 없으면 null입니다. */
+    val color: Int?,
+    /** 공휴일 캘린더인지 여부. 일정이 아니라 날짜 칸 음영으로 표시합니다. */
+    val isHoliday: Boolean = false
 )
 
 data class LocalEvent(
@@ -34,7 +37,11 @@ data class LocalEvent(
     val title: String,
     val startMillis: Long,
     val endMillis: Long,
-    val allDay: Boolean
+    val allDay: Boolean,
+    /** 속한 캘린더의 기본 색상(ARGB). 없으면 null입니다. */
+    val calendarColor: Int? = null,
+    /** 공휴일 캘린더의 일정인지 여부 */
+    val isHoliday: Boolean = false
 )
 
 class CalendarReader(private val context: Context) {
@@ -47,7 +54,8 @@ class CalendarReader(private val context: Context) {
             CalendarContract.Calendars._ID,
             CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
             CalendarContract.Calendars.ACCOUNT_NAME,
-            CalendarContract.Calendars.CALENDAR_COLOR
+            CalendarContract.Calendars.CALENDAR_COLOR,
+            CalendarContract.Calendars.NAME
         )
         val cursor = context.contentResolver.query(
             CalendarContract.Calendars.CONTENT_URI,
@@ -61,12 +69,24 @@ class CalendarReader(private val context: Context) {
             val nameIndex = c.getColumnIndexOrThrow(CalendarContract.Calendars.CALENDAR_DISPLAY_NAME)
             val accountIndex = c.getColumnIndexOrThrow(CalendarContract.Calendars.ACCOUNT_NAME)
             val colorIndex = c.getColumnIndexOrThrow(CalendarContract.Calendars.CALENDAR_COLOR)
+            val nameColumnIndex = c.getColumnIndex(CalendarContract.Calendars.NAME)
             while (c.moveToNext()) {
                 val id = c.getLong(idIndex)
                 val name = c.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: "(이름 없는 캘린더)"
                 val account = c.getString(accountIndex) ?: ""
-                val color = if (c.isNull(colorIndex)) 0xFF03C75A.toInt() else c.getInt(colorIndex)
-                result.add(DeviceCalendar(id = id, displayName = name, accountName = account, color = color))
+                val rawColor = if (c.isNull(colorIndex)) null else c.getInt(colorIndex)
+                // 0(투명/미지정)은 색상 없음으로 취급합니다.
+                val color = rawColor?.takeIf { it != 0 }
+                val calendarName = if (nameColumnIndex >= 0) c.getString(nameColumnIndex) ?: "" else ""
+                result.add(
+                    DeviceCalendar(
+                        id = id,
+                        displayName = name,
+                        accountName = account,
+                        color = color,
+                        isHoliday = isHolidayCalendar(name, account, calendarName)
+                    )
+                )
             }
         }
         return result
@@ -101,6 +121,9 @@ class CalendarReader(private val context: Context) {
         val selection = "${CalendarContract.Instances.CALENDAR_ID} IN ($placeholders)"
         val selectionArgs = calendarIds.map { it.toString() }.toTypedArray()
 
+        // 선택한 캘린더의 기본 색상과 공휴일 여부를 일정에 함께 실어 보냅니다.
+        val calendarMeta = getCalendars().filter { it.id in calendarIds }.associateBy { it.id }
+
         val result = mutableListOf<LocalEvent>()
         val seen = mutableSetOf<String>()
         val cursor = context.contentResolver.query(
@@ -134,7 +157,9 @@ class CalendarReader(private val context: Context) {
                         title = title,
                         startMillis = start,
                         endMillis = end,
-                        allDay = allDay
+                        allDay = allDay,
+                        calendarColor = calendarMeta[calendarId]?.color,
+                        isHoliday = calendarMeta[calendarId]?.isHoliday ?: false
                     )
                 )
             }
@@ -143,6 +168,19 @@ class CalendarReader(private val context: Context) {
     }
 
     companion object {
+        /**
+         * 공휴일 캘린더 판별: 표시 이름/계정/내부 이름에 공휴일·휴일·holiday가 들어간 경우.
+         * 예) "대한민국의 휴일", "공휴일", "Holidays in South Korea",
+         *     "ko.south_korea#holiday@group.v.calendar.google.com"
+         */
+        fun isHolidayCalendar(displayName: String, accountName: String, calendarName: String): Boolean {
+            val haystack = "$displayName $accountName $calendarName".lowercase()
+            return "공휴일" in haystack ||
+                "대한민국의 휴일" in haystack ||
+                "holiday" in haystack ||
+                "holidays" in haystack
+        }
+
         /** 한 번의 동기화로 올릴 수 있는 일정 수 상한(과도한 쓰기 방지) */
         private const val MAX_EVENTS = 10_000
 
