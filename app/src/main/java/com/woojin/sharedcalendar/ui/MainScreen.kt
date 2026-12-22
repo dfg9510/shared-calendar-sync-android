@@ -588,38 +588,12 @@ private fun MonthHome(
                 }
             }
 
-            // 동기화 상태 + 지금 바로 동기화(기존 대비 절반 크기)
+            // 동기화 상태만 메인에 보여줍니다. '지금 바로 동기화' 버튼은 설정 > 자동 동기화에 있습니다.
             item {
-                Column {
-                    SyncStatusLine(
-                        state = state,
-                        onRetryClick = { viewModel.syncNow() }
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        Button(
-                            onClick = { viewModel.syncNow() },
-                            enabled = !state.busy && state.calendarSelectionSaved && state.hasCalendarPermission,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .fillMaxWidth(0.5f)
-                                .height(36.dp)
-                        ) {
-                            if (state.busy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                            } else {
-                                Text("지금 바로 동기화", style = MaterialTheme.typography.labelLarge)
-                            }
-                        }
-                    }
-                }
+                SyncStatusLine(
+                    state = state,
+                    onRetryClick = { viewModel.syncNow() }
+                )
             }
 
             // 멤버 범례: 눌러서 특정 멤버 일정만 켜고 끕니다.
@@ -790,6 +764,26 @@ private fun SyncStatusLine(state: MainUiState, onRetryClick: () -> Unit) {
             TextButton(onClick = onRetryClick, enabled = !state.busy) {
                 Text("재시도")
             }
+        }
+    }
+}
+
+/** 설정 > 자동 동기화 영역의 즉시 동기화 버튼. 동기화 중에는 진행 표시를 보여줍니다. */
+@Composable
+private fun SyncNowButton(state: MainUiState, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        enabled = !state.busy && state.calendarSelectionSaved && state.hasCalendarPermission,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        if (state.busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onPrimary
+            )
+        } else {
+            Text("지금 바로 동기화", style = MaterialTheme.typography.labelLarge)
         }
     }
 }
@@ -1392,6 +1386,11 @@ private fun SettingsScreen(
                     SyncStatusLine(
                         state = state,
                         onRetryClick = { viewModel.syncNow() }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SyncNowButton(
+                        state = state,
+                        onClick = { viewModel.syncNow() }
                     )
                 }
             }
