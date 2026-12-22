@@ -1,8 +1,14 @@
 package com.woojin.sharedcalendar.ui
 
 import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +62,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,6 +75,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -83,6 +93,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.woojin.sharedcalendar.data.DayMemory
 import com.woojin.sharedcalendar.data.DeviceCalendar
 import com.woojin.sharedcalendar.data.SharedEvent
 import java.time.DayOfWeek
@@ -93,6 +104,8 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 앱의 유일한 화면 흐름.
@@ -472,6 +485,20 @@ private fun MonthHome(
     var searchQuery by remember { mutableStateOf("") }
     // 일정 검색 영역은 상단 돋보기 아이콘을 눌렀을 때만 노출합니다.
     var showSearch by remember { mutableStateOf(false) }
+    // 추억 메모 편집 상태: editingMemory가 null이면 새 메모 추가입니다.
+    var showMemoryEditor by remember { mutableStateOf(false) }
+    var editingMemory by remember { mutableStateOf<DayMemory?>(null) }
+    var pickedPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var removePickedPhoto by remember { mutableStateOf(false) }
+    var deletingMemory by remember { mutableStateOf<DayMemory?>(null) }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            pickedPhotoUri = uri
+            removePickedPhoto = false
+        }
+    }
 
     // 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다(숨김 필터 전 기준).
     val uniqueEvents = remember(state.events) {
@@ -504,6 +531,13 @@ private fun MonthHome(
         }
         map
     }
+    val memoriesByDate = remember(state.memories) {
+        state.memories.groupBy { memory ->
+            runCatching { LocalDate.parse(memory.date) }.getOrNull()
+        }.filterKeys { it != null }.mapKeys { it.key!! }
+    }
+    val selectedMemories = memoriesByDate[selectedDate].orEmpty()
+        .sortedBy { it.createdAtMillis }
     val selectedEvents = eventsByDate[selectedDate].orEmpty()
         .sortedWith(compareBy({ !it.allDay }, { it.startMillis }, { it.title }))
     val searchResults = remember(visibleEvents, searchQuery) {
@@ -674,6 +708,7 @@ private fun MonthHome(
                         events = visibleEvents,
                         eventsByDate = eventsByDate,
                         holidayDates = holidayNamesByDate.keys,
+                        memoryDates = memoriesByDate.keys,
                         memberColors = state.memberColors,
                         onMonthChange = { displayedMonth = it },
                         onDateSelect = { date -> selectDate(date, forceOpenDetail = false) },
@@ -734,9 +769,109 @@ private fun MonthHome(
                             )
                         }
                     }
+
+                    // 추억 앨범: 이 날짜의 사진·메모
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "추억",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    editingMemory = null
+                                    pickedPhotoUri = null
+                                    removePickedPhoto = false
+                                    showMemoryEditor = true
+                                },
+                                enabled = !state.busy
+                            ) {
+                                Text("메모 추가")
+                            }
+                        }
+                    }
+                    if (selectedMemories.isEmpty()) {
+                        item {
+                            Text(
+                                text = "사진이나 짧은 메모를 남겨 추억 앨범처럼 모아 보세요.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        items(items = selectedMemories, key = { "memory-${it.docId}" }) { memory ->
+                            MemoryCard(
+                                memory = memory,
+                                memberNames = group?.memberNames ?: emptyMap(),
+                                isMine = memory.authorUid == state.user?.uid,
+                                busy = state.busy,
+                                onEditClick = {
+                                    editingMemory = memory
+                                    pickedPhotoUri = null
+                                    removePickedPhoto = false
+                                    showMemoryEditor = true
+                                },
+                                onDeleteClick = { deletingMemory = memory }
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if (showMemoryEditor) {
+        MemoryEditorDialog(
+            date = selectedDate,
+            editingMemory = editingMemory,
+            pickedPhotoUri = pickedPhotoUri,
+            removePhoto = removePickedPhoto,
+            busy = state.busy,
+            onPickPhoto = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRemovePhoto = {
+                pickedPhotoUri = null
+                removePickedPhoto = true
+            },
+            onDismiss = { showMemoryEditor = false },
+            onSave = { text ->
+                val editing = editingMemory
+                if (editing == null) {
+                    viewModel.addMemory(selectedDate, text, pickedPhotoUri)
+                } else {
+                    viewModel.updateMemory(editing, text, pickedPhotoUri, removePickedPhoto)
+                }
+                showMemoryEditor = false
+            }
+        )
+    }
+
+    deletingMemory?.let { memory ->
+        AlertDialog(
+            onDismissRequest = { deletingMemory = null },
+            title = { Text("추억 메모 삭제") },
+            text = { Text("이 메모와 사진을 삭제할까요? 되돌릴 수 없습니다.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deletingMemory = null
+                        viewModel.deleteMemory(memory)
+                    }
+                ) {
+                    Text("삭제", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingMemory = null }) {
+                    Text("취소")
+                }
+            }
+        )
     }
 }
 
@@ -861,6 +996,7 @@ private fun MonthCalendar(
     events: List<SharedEvent>,
     eventsByDate: Map<LocalDate, List<SharedEvent>>,
     holidayDates: Set<LocalDate>,
+    memoryDates: Set<LocalDate>,
     memberColors: Map<String, Int>,
     onMonthChange: (YearMonth) -> Unit,
     onDateSelect: (LocalDate) -> Unit,
@@ -945,6 +1081,7 @@ private fun MonthCalendar(
                 events = events,
                 eventsByDate = eventsByDate,
                 holidayDates = holidayDates,
+                memoryDates = memoryDates,
                 memberColors = memberColors,
                 onDateSelect = onDateSelect,
                 onMoreClick = onMoreClick
@@ -973,6 +1110,7 @@ private fun WeekRow(
     events: List<SharedEvent>,
     eventsByDate: Map<LocalDate, List<SharedEvent>>,
     holidayDates: Set<LocalDate>,
+    memoryDates: Set<LocalDate>,
     memberColors: Map<String, Int>,
     onDateSelect: (LocalDate) -> Unit,
     onMoreClick: (LocalDate) -> Unit
@@ -1078,6 +1216,17 @@ private fun WeekRow(
                             } else {
                                 dateColor
                             }
+                        )
+                    }
+                    // 추억 메모/사진이 있는 날짜 표시
+                    if (date in memoryDates) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 1.dp)
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(MEMORY_DOT_COLOR)
                         )
                     }
                 }
@@ -1659,6 +1808,9 @@ private val SUNDAY_RED = Color(0xFFE03131)
 /** 공휴일 날짜 칸 빨간색 음영(다크모드에서도 자연스럽도록 반투명 처리) */
 private val HOLIDAY_SHADE = SUNDAY_RED.copy(alpha = 0.14f)
 
+/** 추억 메모/사진이 있는 날짜 점 표시 색상 */
+private val MEMORY_DOT_COLOR = Color(0xFFF08C00)
+
 /** 캘린더 기본 색상이 없을 때 쓰는 기본 지정 색상(ARGB) */
 private const val DEFAULT_CALENDAR_COLOR_ARGB: Int = 0xFF03C75A.toInt()
 private val SATURDAY_BLUE = Color(0xFF1971C2)
@@ -1776,5 +1928,203 @@ private fun formatEventTime(event: SharedEvent): String {
             "${start.toLocalDate().format(DATE_FORMAT)} ${start.format(TIME_FORMAT)} ~ " +
                 "${end.toLocalDate().format(DATE_FORMAT)} ${end.format(TIME_FORMAT)}"
         }
+    }
+}
+
+
+// -------------------------------------------------------------------------
+// 추억 메모/사진 (날짜별 앨범)
+// -------------------------------------------------------------------------
+
+/** 날짜 상세에 보이는 추억 메모 한 건. 내 메모만 수정/삭제할 수 있습니다. */
+@Composable
+private fun MemoryCard(
+    memory: DayMemory,
+    memberNames: Map<String, String>,
+    isMine: Boolean,
+    busy: Boolean,
+    onEditClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    val authorName = memberNames[memory.authorUid]?.takeIf { it.isNotBlank() }
+        ?: memory.authorName.ifBlank { "멤버" }
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            if (memory.photoBase64.isNotEmpty()) {
+                val bitmap = remember(memory.docId, memory.photoBase64) {
+                    decodeBase64Bitmap(memory.photoBase64)
+                }
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "추억 사진",
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            if (memory.text.isNotBlank()) {
+                Text(
+                    text = memory.text,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = authorName +
+                        if (memory.createdAtMillis > 0L) {
+                            " · ${formatLastSync(memory.createdAtMillis)}"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                if (isMine) {
+                    TextButton(onClick = onEditClick, enabled = !busy) {
+                        Text("수정")
+                    }
+                    TextButton(onClick = onDeleteClick, enabled = !busy) {
+                        Text("삭제", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 메모 추가/수정 다이얼로그. 사진은 Photo Picker로 고르고, 저장 시 압축됩니다. */
+@Composable
+private fun MemoryEditorDialog(
+    date: LocalDate,
+    editingMemory: DayMemory?,
+    pickedPhotoUri: Uri?,
+    removePhoto: Boolean,
+    busy: Boolean,
+    onPickPhoto: () -> Unit,
+    onRemovePhoto: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var text by remember(editingMemory?.docId) { mutableStateOf(editingMemory?.text ?: "") }
+    val context = LocalContext.current
+    val pickedBitmap by produceState<Bitmap?>(initialValue = null, pickedPhotoUri) {
+        value = if (pickedPhotoUri == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) { decodeUriBitmap(context, pickedPhotoUri, 720) }
+        }
+    }
+    val existingBitmap = remember(editingMemory?.docId, editingMemory?.photoBase64) {
+        editingMemory?.photoBase64?.takeIf { it.isNotEmpty() }?.let { decodeBase64Bitmap(it) }
+    }
+    val previewBitmap = pickedBitmap ?: if (removePhoto) null else existingBitmap
+    val hasPhoto = pickedPhotoUri != null ||
+        (editingMemory?.photoBase64?.isNotEmpty() == true && !removePhoto)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (editingMemory == null) {
+                    "${date.format(DATE_FORMAT)} 추억 남기기"
+                } else {
+                    "추억 메모 수정"
+                }
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { if (it.length <= 500) text = it },
+                    label = { Text("짧은 메모") },
+                    placeholder = { Text("예: 니지모리에서 기모노 입고 사진 찍은 날") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (previewBitmap != null) {
+                    Image(
+                        bitmap = previewBitmap.asImageBitmap(),
+                        contentDescription = "선택한 사진",
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onPickPhoto, enabled = !busy) {
+                        Text(if (hasPhoto) "사진 바꾸기" else "사진 고르기")
+                    }
+                    if (hasPhoto) {
+                        TextButton(onClick = onRemovePhoto, enabled = !busy) {
+                            Text("사진 빼기")
+                        }
+                    }
+                }
+                Text(
+                    text = "사진은 긴 변 1280px 이하로 줄여 압축해서 공유됩니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(text) },
+                enabled = !busy && (text.isNotBlank() || hasPhoto)
+            ) {
+                Text("저장")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) {
+                Text("취소")
+            }
+        }
+    )
+}
+
+private fun decodeBase64Bitmap(base64: String): Bitmap? {
+    return try {
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** 미리보기용으로 Uri 사진을 축소해 디코딩합니다. */
+private fun decodeUriBitmap(
+    context: android.content.Context,
+    uri: Uri,
+    maxDimension: Int
+): Bitmap? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        var sampleSize = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >= maxDimension) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        }
+    } catch (_: Exception) {
+        null
     }
 }

@@ -40,6 +40,19 @@ data class SharedEvent(
     val isHoliday: Boolean = false
 )
 
+/** 날짜별 추억 메모/사진 문서(groups/{groupId}/memories/{docId}) */
+data class DayMemory(
+    val docId: String = "",
+    val date: String = "", // yyyy-MM-dd
+    val text: String = "",
+    /** 압축·리사이즈한 JPEG의 base64. 사진이 없으면 빈 문자열입니다. */
+    val photoBase64: String = "",
+    val authorUid: String = "",
+    val authorName: String = "",
+    val createdAtMillis: Long = 0L,
+    val updatedAtMillis: Long = 0L
+)
+
 /**
  * Firebase Auth(이메일/비밀번호)와 Firestore 그룹/일정 관리.
  *
@@ -48,6 +61,8 @@ data class SharedEvent(
  *  - groups/{groupId}                   : { name, inviteCode, ownerUid, members[], memberNames{}, createdAt }
  *  - groups/{groupId}/events/{docId}    : { ownerUid, ownerName, calendarId, eventId, title, startMillis, endMillis, allDay, updatedAt }
  *      docId = "${ownerUid}_${calendarId}_${eventId}_${startMillis}" (반복 일정 회차 구분)
+ *  - groups/{groupId}/memories/{docId}  : { date(yyyy-MM-dd), text, photoBase64?, authorUid, authorName, createdAt, updatedAt }
+ *      날짜에 붙이는 추억 메모/사진. 사진은 압축한 JPEG base64로 문서 안에 저장합니다(문서 1MB 제한 고려).
  */
 class GroupRepository {
 
@@ -226,6 +241,7 @@ class GroupRepository {
     suspend fun leaveGroup(groupId: String) {
         val uid = auth.currentUser?.uid ?: return
         deleteMyEvents(groupId, uid)
+        deleteMyMemories(groupId, uid)
 
         val groupRef = db.collection(COLLECTION_GROUPS).document(groupId)
         val snap: DocumentSnapshot? = try {
@@ -265,6 +281,110 @@ class GroupRepository {
                 throw e
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 날짜별 추억 메모/사진
+    // ---------------------------------------------------------------------
+
+    /** 날짜(yyyy-MM-dd)에 메모/사진을 추가합니다. 사진은 압축된 JPEG base64 문자열입니다. */
+    suspend fun addMemory(
+        groupId: String,
+        date: String,
+        text: String,
+        photoBase64: String?,
+        authorName: String
+    ) {
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("로그인이 필요합니다.")
+        val data = mutableMapOf<String, Any>(
+            "date" to date,
+            "text" to text.trim().take(MAX_MEMORY_TEXT_LENGTH),
+            "authorUid" to uid,
+            "authorName" to authorName.trim().ifEmpty { "멤버" }.take(MAX_AUTHOR_NAME_LENGTH),
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (!photoBase64.isNullOrEmpty()) {
+            require(photoBase64.length <= MAX_PHOTO_BASE64_LENGTH) { "사진이 너무 큽니다." }
+            data["photoBase64"] = photoBase64
+        }
+        db.collection(COLLECTION_GROUPS).document(groupId)
+            .collection(COLLECTION_MEMORIES).add(data).await()
+    }
+
+    /**
+     * 내 메모를 수정합니다. photoBase64가 null이면 기존 사진을 유지하고,
+     * 빈 문자열이면 사진을 제거합니다.
+     */
+    suspend fun updateMemory(
+        groupId: String,
+        memoryId: String,
+        text: String,
+        photoBase64: String?
+    ) {
+        val uid = auth.currentUser?.uid ?: throw IllegalStateException("로그인이 필요합니다.")
+        val data = mutableMapOf<String, Any>(
+            "text" to text.trim().take(MAX_MEMORY_TEXT_LENGTH),
+            "authorUid" to uid,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        when {
+            photoBase64 == null -> Unit // 기존 사진 유지
+            photoBase64.isEmpty() -> data["photoBase64"] = FieldValue.delete()
+            else -> {
+                require(photoBase64.length <= MAX_PHOTO_BASE64_LENGTH) { "사진이 너무 큽니다." }
+                data["photoBase64"] = photoBase64
+            }
+        }
+        db.collection(COLLECTION_GROUPS).document(groupId)
+            .collection(COLLECTION_MEMORIES).document(memoryId).update(data).await()
+    }
+
+    suspend fun deleteMemory(groupId: String, memoryId: String) {
+        db.collection(COLLECTION_GROUPS).document(groupId)
+            .collection(COLLECTION_MEMORIES).document(memoryId).delete().await()
+    }
+
+    /** 그룹 나가기 전에 내가 남긴 메모/사진을 모두 삭제합니다. */
+    suspend fun deleteMyMemories(groupId: String, uid: String) {
+        val col = db.collection(COLLECTION_GROUPS).document(groupId).collection(COLLECTION_MEMORIES)
+        val myDocs = col.whereEqualTo("authorUid", uid).get().await().documents
+        if (myDocs.isEmpty()) return
+        for (chunk in myDocs.chunked(BATCH_LIMIT)) {
+            val batch = db.batch()
+            for (doc in chunk) batch.delete(doc.reference)
+            batch.commit().await()
+        }
+    }
+
+    /** 그룹 전체의 추억 메모/사진을 날짜 오름차순으로 실시간 구독합니다. */
+    fun listenMemories(
+        groupId: String,
+        onData: (List<DayMemory>) -> Unit,
+        onError: (String) -> Unit
+    ): ListenerRegistration {
+        return db.collection(COLLECTION_GROUPS).document(groupId).collection(COLLECTION_MEMORIES)
+            .orderBy("date", Query.Direction.ASCENDING)
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    onError(error.localizedMessage ?: "추억 메모를 불러오지 못했습니다.")
+                    return@addSnapshotListener
+                }
+                val memories = snap?.documents?.map { d ->
+                    DayMemory(
+                        docId = d.id,
+                        date = d.getString("date") ?: "",
+                        text = d.getString("text") ?: "",
+                        photoBase64 = d.getString("photoBase64") ?: "",
+                        authorUid = d.getString("authorUid") ?: "",
+                        authorName = d.getString("authorName") ?: "멤버",
+                        createdAtMillis = d.getTimestamp("createdAt")?.toDate()?.time ?: 0L,
+                        updatedAtMillis = d.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
+                    )
+                }.orEmpty()
+                    .sortedWith(compareBy({ it.date }, { it.createdAtMillis }))
+                onData(memories)
+            }
     }
 
     // ---------------------------------------------------------------------
@@ -362,6 +482,11 @@ class GroupRepository {
     private companion object {
         const val COLLECTION_GROUPS = "groups"
         const val COLLECTION_EVENTS = "events"
+        const val COLLECTION_MEMORIES = "memories"
+        const val MAX_MEMORY_TEXT_LENGTH = 500
+        const val MAX_AUTHOR_NAME_LENGTH = 30
+        // Firestore 문서 1MB 제한을 고려한 base64 상한(약 487KB 바이너리)
+        const val MAX_PHOTO_BASE64_LENGTH = 650_000
         const val COLLECTION_INVITES = "invites"
         const val INVITE_CODE_LENGTH = 6
         const val BATCH_LIMIT = 400

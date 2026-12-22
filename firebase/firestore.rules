@@ -5,6 +5,8 @@ rules_version = '2';
 // - 그룹(groups/{groupId})은 멤버만 읽을 수 있고, 멤버 추가/제거는 본인에 대해서만 가능합니다.
 // - 일정(groups/{groupId}/events/{docId})은 그룹 멤버만 읽을 수 있으며, 만들기/수정/삭제는
 //   작성자 본인(ownerUid == request.auth.uid)만 할 수 있습니다.
+// - 추억 메모(groups/{groupId}/memories/{docId})도 멤버만 읽을 수 있으며, 만들기/수정/삭제는
+//   작성자 본인(authorUid == request.auth.uid)만 할 수 있습니다. 사진은 압축 base64로 크기 제한이 있습니다.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -42,6 +44,12 @@ service cloud.firestore {
 
       function isMember() {
         return isSignedIn() && request.auth.uid in resource.data.members;
+      }
+
+      // 하위 컬렉션(events/memories)에서 그룹 멤버인지 확인합니다.
+      function memberOfGroup() {
+        return isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members;
       }
 
       // members / memberNames 외의 필드는 바꿀 수 없습니다.
@@ -119,11 +127,6 @@ service cloud.firestore {
       // ---------------------------------------------------------------
       match /events/{eventDocId} {
 
-        function memberOfGroup() {
-          return isSignedIn()
-            && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members;
-        }
-
         // 저장할 수 있는 필드와 형식을 제한합니다. (최소 정보만 저장)
         function validEvent() {
           return request.resource.data.keys().hasOnly([
@@ -162,6 +165,52 @@ service cloud.firestore {
         // 삭제는 기존 문서의 작성자 본인만 가능합니다. (타인 일정 변조·삭제 차단)
         allow delete: if memberOfGroup()
           && resource.data.ownerUid == request.auth.uid;
+      }
+
+      // ---------------------------------------------------------------
+      // 추억 메모/사진: groups/{groupId}/memories/{memoryId}
+      //   { date(yyyy-MM-dd), text, photoBase64?, authorUid, authorName, createdAt, updatedAt }
+      //   사진은 압축·리사이즈한 JPEG base64 (문서 1MB 제한 고려해 길이 제한)
+      // ---------------------------------------------------------------
+      match /memories/{memoryId} {
+
+        function validMemory() {
+          return request.resource.data.keys().hasOnly([
+              'date', 'text', 'photoBase64', 'authorUid', 'authorName', 'createdAt', 'updatedAt'
+            ])
+            && request.resource.data.keys().hasAll([
+              'date', 'text', 'authorUid', 'authorName'
+            ])
+            && request.resource.data.date is string
+            && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            && request.resource.data.text is string
+            && request.resource.data.text.size() <= 500
+            && (!('photoBase64' in request.resource.data)
+              || (request.resource.data.photoBase64 is string
+                && request.resource.data.photoBase64.size() <= 650000))
+            && (request.resource.data.text.size() > 0
+              || ('photoBase64' in request.resource.data
+                && request.resource.data.photoBase64.size() > 0))
+            && request.resource.data.authorUid == request.auth.uid
+            && request.resource.data.authorName is string
+            && request.resource.data.authorName.size() <= 30;
+        }
+
+        // 그룹 멤버 누구나 추억 메모/사진을 읽을 수 있습니다.
+        allow read: if memberOfGroup();
+
+        // 새 메모는 그룹 멤버이면서 내 이름(authorUid == 내 uid)으로만 만들 수 있습니다.
+        allow create: if memberOfGroup()
+          && validMemory();
+
+        // 수정은 기존 문서의 작성자 본인만 가능합니다.
+        allow update: if memberOfGroup()
+          && resource.data.authorUid == request.auth.uid
+          && validMemory();
+
+        // 삭제는 기존 문서의 작성자 본인만 가능합니다.
+        allow delete: if memberOfGroup()
+          && resource.data.authorUid == request.auth.uid;
       }
     }
   }

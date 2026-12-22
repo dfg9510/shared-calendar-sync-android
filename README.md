@@ -10,6 +10,7 @@ Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 
   1. 캘린더가 바뀌면 즉시(OS 배치 정책 안에서) 자동 동기화 — WorkManager `addContentUriTrigger(CalendarContract.Events.CONTENT_URI)` + OneTimeWorkRequest, 실행이 끝나면 Worker가 스스로 다음 트리거를 다시 겁니다.
   2. 15분마다 백업 동기화 — WorkManager `PeriodicWorkRequest` (WorkManager 최소 주기 15분)
 - **서버 규칙**: Firestore 보안 규칙(`firebase/firestore.rules`)으로 그룹 멤버만 일정을 읽을 수 있고, 일정 만들기/수정/삭제는 작성자 본인(`ownerUid == request.auth.uid`)만 할 수 있습니다.
+- **추억 앨범(사진·메모)**: 날짜를 누르면 그날 상세 아래 **추억** 영역에서 사진과 짧은 메모(500자 이내)를 남길 수 있습니다. 메모가 있는 날짜는 달력에 주황 점으로 표시됩니다. 사진은 Photo Picker로 고르고 긴 변 1280px 이하·약 450KB 이하 JPEG로 압축해 base64로 Firestore 문서에 저장합니다(별도 Storage 불필요). 수정/삭제는 작성자 본인만 할 수 있고, 그룹을 나가면 내가 남긴 메모도 함께 삭제됩니다.
 - **중복 방지**: 일정 문서 ID가 `{uid}_{calendarId}_{eventId}_{startMillis}`로 고정되어 같은 일정은 몇 번 동기화해도 문서 하나로만 유지되고, 로컬에 없는 문서는 동기화 때 정리됩니다. 화면에서도 문서 ID/일정 키 기준으로 한 번 더 중복을 제거해 보여줍니다.
 - **오프라인 캐시**: Firestore 영구 캐시(persistent cache)를 명시적으로 켜서, 마지막으로 동기화된 그룹/일정이 오프라인에서도 그대로 보입니다.
 
@@ -68,7 +69,8 @@ Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 
    - `invites/{code}`: 로그인한 사용자만 조회, 만든 사람만 삭제
    - `groups/{groupId}`: 멤버만 읽기 / 생성은 로그인한 사용자 본인(초대코드 문서가 먼저 있어야 함) / 수정은 "초대코드가 맞는 본인 추가" 또는 "본인 제거"만
    - `groups/{groupId}/events/{docId}`: 멤버만 읽기 / 만들기·수정·삭제는 멤버이면서 작성자 본인(`ownerUid == request.auth.uid`)만
-   - ⚠️ 일정 문서에 `calendarId`, `calendarColor`(캘린더 기본 색상), `isHoliday`(공휴일 여부) 필드가 추가됐습니다. 이미 규칙을 게시한 경우 **새 `firestore.rules` 내용을 다시 게시**해야 동기화가 거부되지 않습니다.
+   - `groups/{groupId}/memories/{docId}`: 멤버만 읽기 / 만들기·수정·삭제는 멤버이면서 작성자 본인(`authorUid == request.auth.uid`)만 / 메모 500자, 사진 base64 650,000자 이하
+   - ⚠️ 일정 문서에 `calendarId`, `calendarColor`(캘린더 기본 색상), `isHoliday`(공휴일 여부) 필드가 추가됐고, 추억 메모용 `memories` 컬렉션이 새로 생겼습니다. 이미 규칙을 게시한 경우 **새 `firestore.rules` 내용을 다시 게시**해야 동기화와 추억 메모가 거부되지 않습니다.
 
 ### 3-5. 안드로이드 앱 등록 + `google-services.json` 받기
 1. Firebase 콘솔 왼쪽 위 **프로젝트 설정(톱니바퀴) > 프로젝트 설정** → **Your apps** 탭 → **Android** 아이콘(안드로이드 로봇)을 누릅니다.
@@ -111,8 +113,9 @@ Kotlin + Jetpack Compose(Material 3) + Firebase Auth/Firestore + WorkManager로 
    - **일정 검색**에서 제목으로 찾으면 결과를 눌러 해당 날짜로 바로 이동합니다.
    - **멤버별 색상**은 설정에서 멤버마다 고를 수 있고, 이 기기에만 저장됩니다. 고르지 않으면 각 캘린더의 **기본 색상**을 쓰고, 그것도 없으면 기본 지정 색상을 씁니다.
    - **공휴일 캘린더**(예: 대한민국의 휴일) 일정은 일정 바/목록으로 추가되지 않고 **날짜 칸 자체에 빨간색 음영**으로 표시됩니다. 날짜를 누르면 상세 위에 공휴일 이름만 표시됩니다.
+   - **추억 앨범**: 날짜 상세 아래 **추억 > 메모 추가**에서 사진·짧은 메모를 남기면 멤버 전원이 볼 수 있습니다. 메모 있는 날짜는 주황 점으로 표시되고, 내 메모는 수정/삭제할 수 있습니다.
 7. **공유 해제 (내 일정 삭제)**: 그룹에는 남되 내가 공유한 일정만 서버에서 모두 지우고 캘린더 선택을 해제합니다. 나중에 다시 캘린더를 고르면 다시 공유됩니다.
-8. **그룹 나가기 (내 일정 삭제)**: 그룹에서 나가면 내가 올린 일정이 서버에서 모두 삭제되고 자동 동기화가 꺼집니다.
+8. **그룹 나가기 (내 일정 삭제)**: 그룹에서 나가면 내가 올린 일정과 추억 메모가 서버에서 모두 삭제되고 자동 동기화가 꺼집니다.
 
 ---
 
@@ -156,6 +159,7 @@ invites/{code}                      { groupId, createdBy, createdAt }
 groups/{groupId}                    { name, inviteCode, ownerUid, members:[uid,...], memberNames:{uid:닉네임}, createdAt }
 groups/{groupId}/events/{uid}_{calendarId}_{eventId}_{startMillis}
                                     { ownerUid, ownerName, calendarId, eventId, title, startMillis, endMillis, allDay, updatedAt }
+groups/{groupId}/memories/{docId}   { date(yyyy-MM-dd), text, photoBase64?, authorUid, authorName, createdAt, updatedAt }
 ```
 
 - 일정 문서 ID가 `{내 uid}_{calendarId}_{eventId}_{startMillis}` 이므로 멤버마다 자기 문서만 만들고 고칠 수 있고, 반복 일정 회차끼리 겹치지 않습니다.
@@ -180,4 +184,5 @@ groups/{groupId}/events/{uid}_{calendarId}_{eventId}_{startMillis}
 
 - Firebase **Spark(무료) 플랜** 범위에서 소규모 지인 그룹(수 명~수십 명) 사용은 충분합니다.
 - Firestore 읽기/쓰기는 그룹 멤버 수 × 일정 수만큼 발생합니다. 일정이 아주 많은 캘린더(수천 개)는 공유용으로 적합하지 않을 수 있습니다.
+- 추억 사진은 문서 안에 압축 base64로 저장되므로 사진이 많아지면 앱을 열 때 내려받는 양이 늘어납니다. 소규모 그룹에서 가끔 남기는 용도에 맞춘 설계입니다.
 - 이 앱은 공개 배포용이 아니라 지인끼리 쓰는 초기 버전입니다. 앱을 지우거나 로그아웃하면 기기 설정(선택한 캘린더 등)은 초기화되며, 서버에 올라간 일정은 '공유 해제'나 '그룹 나가기'를 눌러야 지워집니다.

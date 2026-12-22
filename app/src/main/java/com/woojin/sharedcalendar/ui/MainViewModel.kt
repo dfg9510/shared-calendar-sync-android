@@ -2,6 +2,12 @@ package com.woojin.sharedcalendar.ui
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.auth.FirebaseAuth
@@ -10,6 +16,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.woojin.sharedcalendar.data.AppPreferences
+import com.woojin.sharedcalendar.data.DayMemory
 import com.woojin.sharedcalendar.data.CalendarReader
 import com.woojin.sharedcalendar.data.DeviceCalendar
 import com.woojin.sharedcalendar.data.GroupData
@@ -24,6 +31,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.time.LocalDate
+import kotlin.math.max
 
 /** 화면 전체가 구독하는 UI 상태 */
 data class MainUiState(
@@ -32,6 +42,7 @@ data class MainUiState(
     val groupId: String? = null,
     val group: GroupData? = null,
     val events: List<SharedEvent> = emptyList(),
+    val memories: List<DayMemory> = emptyList(),
     val calendars: List<DeviceCalendar> = emptyList(),
     val hasCalendarPermission: Boolean = false,
     val selectedCalendarIds: Set<Long> = emptySet(),
@@ -71,6 +82,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var groupRegistration: ListenerRegistration? = null
     private var eventsRegistration: ListenerRegistration? = null
+    private var memoriesRegistration: ListenerRegistration? = null
     private var attachedGroupId: String? = null
 
     private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -84,7 +96,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     user = null,
                     groupId = null,
                     group = null,
-                    events = emptyList()
+                    events = emptyList(),
+                    memories = emptyList()
                 )
             }
         } else {
@@ -367,7 +380,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         groupId = null,
                         group = null,
                         events = emptyList(),
-                        message = "그룹에서 나갔고 내가 올린 일정을 모두 삭제했습니다."
+                        memories = emptyList(),
+                        message = "그룹에서 나갔고 내가 올린 일정과 추억 메모를 모두 삭제했습니다."
                     )
                 }
             } catch (e: Exception) {
@@ -515,6 +529,170 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------------------
+    // 날짜별 추억 메모/사진
+    // ---------------------------------------------------------------------
+
+    /**
+     * 선택한 날짜에 메모/사진을 추가합니다.
+     * 사진(Uri)은 최대 1280px로 줄이고 JPEG로 압축해 base64로 저장합니다.
+     */
+    fun addMemory(date: LocalDate, text: String, photoUri: Uri?) {
+        val groupId = _uiState.value.groupId ?: return
+        if (text.isBlank() && photoUri == null) {
+            postMessage("메모를 입력하거나 사진을 골라 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val photoBase64 = photoUri?.let {
+                    withContext(Dispatchers.IO) { compressPhotoToBase64(it) }
+                }
+                withContext(Dispatchers.IO) {
+                    repo.addMemory(
+                        groupId = groupId,
+                        date = date.toString(),
+                        text = text,
+                        photoBase64 = photoBase64,
+                        authorName = _uiState.value.nickname
+                    )
+                }
+                _uiState.update { it.copy(busy = false, message = "추억 메모를 남겼습니다.") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "메모 저장에 실패했습니다.")) }
+            }
+        }
+    }
+
+    /** 내 메모 수정. photoUri가 있으면 사진 교체, removePhoto면 사진 제거, 둘 다 아니면 유지합니다. */
+    fun updateMemory(memory: DayMemory, text: String, photoUri: Uri?, removePhoto: Boolean) {
+        val groupId = _uiState.value.groupId ?: return
+        val willHavePhoto = photoUri != null || (memory.photoBase64.isNotEmpty() && !removePhoto)
+        if (text.isBlank() && !willHavePhoto) {
+            postMessage("메모를 입력하거나 사진을 골라 주세요.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                val photoBase64: String? = when {
+                    photoUri != null -> withContext(Dispatchers.IO) { compressPhotoToBase64(photoUri) }
+                    removePhoto -> ""
+                    else -> null
+                }
+                withContext(Dispatchers.IO) {
+                    repo.updateMemory(groupId, memory.docId, text, photoBase64)
+                }
+                _uiState.update { it.copy(busy = false, message = "추억 메모를 수정했습니다.") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "메모 수정에 실패했습니다.")) }
+            }
+        }
+    }
+
+    fun deleteMemory(memory: DayMemory) {
+        val groupId = _uiState.value.groupId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busy = true) }
+            try {
+                withContext(Dispatchers.IO) { repo.deleteMemory(groupId, memory.docId) }
+                _uiState.update { it.copy(busy = false, message = "추억 메모를 삭제했습니다.") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busy = false, message = friendlyMessage(e, "메모 삭제에 실패했습니다.")) }
+            }
+        }
+    }
+
+    /**
+     * 사진을 Firestore 문서(1MB)에 들어갈 크기로 압축합니다.
+     * 긴 변 최대 1280px, JPEG 품질을 낮춰 가며 약 450KB 이하로 맞춥니다.
+     */
+    private fun compressPhotoToBase64(uri: Uri): String {
+        val resolver = appContext.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            ?: throw IllegalStateException("사진을 열 수 없습니다.")
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalStateException("사진 형식을 읽을 수 없습니다.")
+        }
+        var sampleSize = 1
+        while (max(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >= MAX_PHOTO_DIMENSION) {
+            sampleSize *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        var bitmap = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        } ?: throw IllegalStateException("사진을 열 수 없습니다.")
+
+        // EXIF 방향 보정
+        val orientation = try {
+            resolver.openInputStream(uri)?.use {
+                ExifInterface(it).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees != 0f) {
+            val matrix = Matrix().apply { postRotate(degrees) }
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated !== bitmap) bitmap.recycle()
+            bitmap = rotated
+        }
+
+        // 긴 변 1280px로 축소
+        val longest = max(bitmap.width, bitmap.height)
+        if (longest > MAX_PHOTO_DIMENSION) {
+            val scale = MAX_PHOTO_DIMENSION.toFloat() / longest
+            val scaled = Bitmap.createScaledBitmap(
+                bitmap,
+                max(1, (bitmap.width * scale).toInt()),
+                max(1, (bitmap.height * scale).toInt()),
+                true
+            )
+            if (scaled !== bitmap) bitmap.recycle()
+            bitmap = scaled
+        }
+
+        var quality = 82
+        var bytes: ByteArray
+        while (true) {
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, stream)
+            bytes = stream.toByteArray()
+            if (bytes.size <= MAX_PHOTO_BYTES || quality <= 40) break
+            quality -= 14
+        }
+        // 품질만으로 부족하면 크기를 줄여 다시 압축합니다.
+        while (bytes.size > MAX_PHOTO_BYTES && max(bitmap.width, bitmap.height) > 320) {
+            val scaled = Bitmap.createScaledBitmap(
+                bitmap,
+                max(1, (bitmap.width * 0.8f).toInt()),
+                max(1, (bitmap.height * 0.8f).toInt()),
+                true
+            )
+            if (scaled !== bitmap) bitmap.recycle()
+            bitmap = scaled
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 70, stream)
+            bytes = stream.toByteArray()
+        }
+        bitmap.recycle()
+        if (bytes.size > MAX_PHOTO_BYTES) {
+            throw IllegalStateException("사진이 너무 커서 저장할 수 없습니다. 다른 사진을 골라 주세요.")
+        }
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    // ---------------------------------------------------------------------
     // 실시간 구독
     // ---------------------------------------------------------------------
 
@@ -536,6 +714,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             groupId = null,
                             group = null,
                             events = emptyList(),
+                            memories = emptyList(),
                             message = "그룹 정보를 찾을 수 없습니다. 새 그룹을 만들거나 초대코드로 다시 참여해 주세요."
                         )
                     }
@@ -556,13 +735,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(message = "공유 일정을 불러오지 못했습니다: $error") }
             }
         )
+        memoriesRegistration = repo.listenMemories(
+            groupId = groupId,
+            onData = { memories ->
+                _uiState.update { it.copy(memories = memories) }
+            },
+            onError = { error ->
+                // 규칙 재게시 전이면 권한 오류가 날 수 있습니다. 일정 화면은 그대로 두고 안내만 합니다.
+                _uiState.update { it.copy(message = "추억 메모를 불러오지 못했습니다. Firestore 규칙 재게시가 필요할 수 있습니다: $error") }
+            }
+        )
     }
 
     private fun detachListeners() {
         groupRegistration?.remove()
         eventsRegistration?.remove()
+        memoriesRegistration?.remove()
         groupRegistration = null
         eventsRegistration = null
+        memoriesRegistration = null
     }
 
     // ---------------------------------------------------------------------
@@ -608,5 +799,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val MAX_NICKNAME_LENGTH = 20
+        const val MAX_PHOTO_DIMENSION = 1280
+        // base64로 약 600K자 이하가 되도록 바이너리 상한을 둡니다.
+        const val MAX_PHOTO_BYTES = 450_000
     }
 }
