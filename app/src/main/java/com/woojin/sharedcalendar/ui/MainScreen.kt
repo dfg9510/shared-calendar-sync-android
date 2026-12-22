@@ -473,18 +473,22 @@ private fun MonthHome(
     // 일정 검색 영역은 상단 돋보기 아이콘을 눌렀을 때만 노출합니다.
     var showSearch by remember { mutableStateOf(false) }
 
-    // 범례에서 꺼 둔 멤버의 일정은 숨기고, 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다.
-    val dedupedEvents = remember(state.events, state.hiddenMemberUids) {
+    // 같은 일정이 겹쳐 들어와도 한 번만 보여줍니다(숨김 필터 전 기준).
+    val uniqueEvents = remember(state.events) {
         state.events
             .distinctBy { it.docId }
             .distinctBy { listOf(it.ownerUid, it.calendarId, it.eventId, it.startMillis) }
-            .filter { it.ownerUid !in state.hiddenMemberUids }
+    }
+    // 범례에서 꺼 둔 멤버의 일정은 숨깁니다.
+    val dedupedEvents = remember(uniqueEvents, state.hiddenMemberUids) {
+        uniqueEvents.filter { it.ownerUid !in state.hiddenMemberUids }
     }
     // 공휴일 캘린더 일정은 일정 목록/바/검색/상세에 넣지 않고 날짜 칸 음영으로만 표시합니다.
     val visibleEvents = remember(dedupedEvents) { dedupedEvents.filter { !it.isHoliday } }
-    val holidayNamesByDate = remember(dedupedEvents) {
+    // 공휴일 음영은 멤버를 숨겨도 그룹 전체에 유지되도록 숨김 필터 전 목록에서 만듭니다.
+    val holidayNamesByDate = remember(uniqueEvents) {
         val map = mutableMapOf<LocalDate, MutableSet<String>>()
-        for (event in dedupedEvents.filter { it.isHoliday }) {
+        for (event in uniqueEvents.filter { it.isHoliday }) {
             for (date in eventDates(event)) {
                 map.getOrPut(date) { mutableSetOf() }.add(event.title)
             }
@@ -725,10 +729,11 @@ private fun MonthHome(
                             }
                         }
                     }
-                    holidayNamesByDate[selectedDate]?.let { holidayNames ->
+                    val selectedHolidayNames = holidayNamesByDate[selectedDate]
+                    if (selectedHolidayNames != null) {
                         item {
                             Text(
-                                text = "공휴일 · ${holidayNames.joinToString(", ")}",
+                                text = "공휴일 · ${selectedHolidayNames.joinToString(", ")}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = SUNDAY_RED
@@ -736,12 +741,15 @@ private fun MonthHome(
                         }
                     }
                     if (selectedEvents.isEmpty()) {
-                        item {
-                            Text(
-                                text = "이 날은 공유된 일정이 없어요.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        // 공휴일만 있는 날짜는 위의 공휴일 표시로 충분하므로 빈 일정 문구를 숨깁니다.
+                        if (selectedHolidayNames == null) {
+                            item {
+                                Text(
+                                    text = "이 날은 공유된 일정이 없어요.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     } else {
                         items(items = selectedEvents, key = { it.docId }) { event ->
@@ -1587,7 +1595,7 @@ private fun MemberColorSection(state: MainUiState, viewModel: MainViewModel) {
                     ?: state.events.firstOrNull { it.ownerUid == uid }?.ownerName?.ifBlank { null }
                     ?: "멤버"
                 val currentArgb = state.memberColors[uid]
-                    ?: state.events.firstOrNull { it.ownerUid == uid && it.calendarColor != null }?.calendarColor
+                    ?: state.events.firstOrNull { it.ownerUid == uid && it.calendarColor != null && !it.isHoliday }?.calendarColor
                     ?: defaultMemberColorArgb(uid)
 
                 Column(modifier = Modifier.padding(vertical = 6.dp)) {
@@ -1649,8 +1657,8 @@ private fun MemberColorSection(state: MainUiState, viewModel: MainViewModel) {
 
 private val SUNDAY_RED = Color(0xFFE03131)
 
-/** 공휴일 날짜 칸 빨간색 음영 */
-private val HOLIDAY_SHADE = Color(0xFFFFE3E3)
+/** 공휴일 날짜 칸 빨간색 음영(다크모드에서도 자연스럽도록 반투명 처리) */
+private val HOLIDAY_SHADE = SUNDAY_RED.copy(alpha = 0.14f)
 
 /** 캘린더 기본 색상이 없을 때 쓰는 기본 지정 색상(ARGB) */
 private const val DEFAULT_CALENDAR_COLOR_ARGB: Int = 0xFF03C75A.toInt()
@@ -1694,7 +1702,7 @@ private fun memberColor(
     events: List<SharedEvent> = emptyList()
 ): Color {
     val argb = chosenColors[uid]
-        ?: events.firstOrNull { it.ownerUid == uid && it.calendarColor != null }?.calendarColor
+        ?: events.firstOrNull { it.ownerUid == uid && it.calendarColor != null && !it.isHoliday }?.calendarColor
         ?: defaultMemberColorArgb(uid)
     return calendarColor(argb)
 }
